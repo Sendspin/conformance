@@ -16,5 +16,9 @@ let package = Package(
                 .product(name: "SendspinKit", package: "SendspinKit"),
             ]
         ),
+        .testTarget(
+            name: "ConformanceSendspinKitClientTests",
+            dependencies: ["ConformanceSendspinKitClient"]
+        ),
     ]
 )
