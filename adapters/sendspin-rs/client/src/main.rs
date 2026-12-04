@@ -340,10 +340,11 @@ fn build_protocol_client_builder(args: &Args) -> ProtocolClientBuilder {
         .initial_player_state(PlayerState {
             volume: Some(100),
             muted: Some(false),
-            static_delay_ms: None,
+            output_delay_ms: None,
             min_buffer_ms: None,
             required_lead_time_ms: None,
             supported_commands: None,
+            format: None,
         })
         .build()
 }
