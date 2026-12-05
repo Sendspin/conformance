@@ -2,8 +2,8 @@ use clap::Parser;
 use sendspin::audio::{AudioBuffer, OutputError, PlayerEvent, PlayerOutput};
 use sendspin::protocol::messages::{
     ArtworkChannel, ArtworkSource, ArtworkV1Support, AudioFormatSpec, ClientCommand,
-    ControllerCommand, ControllerCommandType, ControllerState, ImageFormat, Message,
-    MetadataState, PlayerState, PlayerV1Support, StreamPlayerConfig,
+    ControllerCommand, ControllerCommandType, ControllerState, ImageFormat, Message, MetadataState,
+    PlayerState, PlayerStateCommand, PlayerV1Support, StreamPlayerConfig,
 };
 use sendspin::roles::{ArtworkEvent, ArtworkOutput};
 use sendspin::{MemoryStore, ProtocolClient, ProtocolClientBuilder};
@@ -246,7 +246,6 @@ fn build_ready(args: &Args, url: Option<&str>) -> serde_json::Value {
     value
 }
 
-
 struct NullOutput;
 
 impl PlayerOutput for NullOutput {
@@ -262,7 +261,7 @@ impl PlayerOutput for NullOutput {
     fn set_mute(&self, _: bool) -> Result<(), OutputError> {
         Ok(())
     }
-    fn set_static_delay(&self, _: u16) -> Result<(), OutputError> {
+    fn set_output_delay(&self, _: u16) -> Result<(), OutputError> {
         Ok(())
     }
 }
@@ -340,10 +339,10 @@ fn build_protocol_client_builder(args: &Args) -> ProtocolClientBuilder {
         .initial_player_state(PlayerState {
             volume: Some(100),
             muted: Some(false),
-            output_delay_ms: None,
-            min_buffer_ms: None,
-            required_lead_time_ms: None,
-            supported_commands: None,
+            output_delay_ms: 0,
+            min_buffer_ms: 0,
+            required_lead_time_ms: 0,
+            supported_commands: Vec::<PlayerStateCommand>::new(),
             format: None,
         })
         .build()
@@ -448,7 +447,9 @@ async fn run_session(args: &Args, client: ProtocolClient) -> serde_json::Value {
             observed.controller_state = Some(normalize_controller(controller));
             if is_controller_scenario(&args.scenario_id)
                 && observed.sent_command.is_none()
-                && controller.supported_commands.contains(&args.controller_command)
+                && controller
+                    .supported_commands
+                    .contains(&args.controller_command)
             {
                 let command: ControllerCommandType = serde_json::from_value(
                     serde_json::Value::String(args.controller_command.clone()),
@@ -560,8 +561,8 @@ async fn connect_or_accept(args: &Args) -> Result<ProtocolClient, String> {
     let timeout = Duration::from_secs_f64(args.timeout_seconds);
     if args.initiator_role == "client" {
         write_json(&args.ready, &build_ready(args, None))?;
-        let url = wait_for_server_url(&args.registry, &args.server_name, args.timeout_seconds)
-            .await?;
+        let url =
+            wait_for_server_url(&args.registry, &args.server_name, args.timeout_seconds).await?;
         return builder
             .connect(&url)
             .await
