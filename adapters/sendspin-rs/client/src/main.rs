@@ -90,15 +90,15 @@ impl FloatPcmHasher {
     fn update_from_pcm_bytes(&mut self, pcm_bytes: &[u8], bit_depth: u8) -> Result<(), String> {
         match bit_depth {
             16 => {
-                for chunk in pcm_bytes.chunks_exact(2) {
-                    let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
+                for chunk in pcm_bytes.as_chunks::<2>().0 {
+                    let sample = i16::from_le_bytes(*chunk) as f32 / 32768.0;
                     self.hasher.update(sample.to_le_bytes());
                     self.sample_count += 1;
                 }
                 Ok(())
             }
             24 => {
-                for chunk in pcm_bytes.chunks_exact(3) {
+                for chunk in pcm_bytes.as_chunks::<3>().0 {
                     let mut value =
                         (chunk[0] as i32) | ((chunk[1] as i32) << 8) | ((chunk[2] as i32) << 16);
                     if value & 0x800000 != 0 {
@@ -111,10 +111,8 @@ impl FloatPcmHasher {
                 Ok(())
             }
             32 => {
-                for chunk in pcm_bytes.chunks_exact(4) {
-                    let sample = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-                        as f32
-                        / 2_147_483_648.0;
+                for chunk in pcm_bytes.as_chunks::<4>().0 {
+                    let sample = i32::from_le_bytes(*chunk) as f32 / 2_147_483_648.0;
                     self.hasher.update(sample.to_le_bytes());
                     self.sample_count += 1;
                 }
@@ -182,6 +180,27 @@ fn is_artwork_scenario(scenario_id: &str) -> bool {
         scenario_id,
         "client-initiated-artwork" | "server-initiated-artwork"
     )
+}
+
+fn is_format_preference_scenario(scenario_id: &str) -> bool {
+    matches!(
+        scenario_id,
+        "client-initiated-state-format-pcm" | "client-initiated-state-format-flac"
+    )
+}
+
+fn format_preference_target(scenario_id: &str) -> Option<AudioFormatSpec> {
+    let spec = |codec: &str, bit_depth| AudioFormatSpec {
+        codec: codec.to_string(),
+        channels: 1,
+        sample_rate: 8000,
+        bit_depth,
+    };
+    match scenario_id {
+        "client-initiated-state-format-pcm" => Some(spec("pcm", 16)),
+        "client-initiated-state-format-flac" => Some(spec("flac", 16)),
+        _ => None,
+    }
 }
 
 async fn wait_for_server_url(
@@ -312,7 +331,19 @@ fn build_protocol_client_builder(args: &Args) -> ProtocolClientBuilder {
         sample_rate: 8000,
         bit_depth,
     };
-    let supported_formats = if args.preferred_codec == "pcm" {
+    let supported_formats = if args.scenario_id == "client-initiated-state-format-pcm" {
+        vec![pcm(24), pcm(16)]
+    } else if args.scenario_id == "client-initiated-state-format-flac" {
+        vec![
+            pcm(16),
+            AudioFormatSpec {
+                codec: "flac".to_string(),
+                channels: 1,
+                sample_rate: 8000,
+                bit_depth: 16,
+            },
+        ]
+    } else if args.preferred_codec == "pcm" {
         let bit_depth = if args.scenario_id == "server-initiated-pcm-24bit" {
             24
         } else {
@@ -354,6 +385,28 @@ struct PlayerObservation {
     chunk_count: usize,
     encoded: Sha256,
     pcm: FloatPcmHasher,
+    stream_start_count: usize,
+    initial_format: Option<StreamPlayerConfig>,
+    final_format: Option<StreamPlayerConfig>,
+    requested_format: Option<AudioFormatSpec>,
+}
+
+fn normalize_stream_format(config: &StreamPlayerConfig) -> serde_json::Value {
+    serde_json::json!({
+        "codec": config.codec,
+        "sample_rate": config.sample_rate,
+        "channels": config.channels,
+        "bit_depth": config.bit_depth,
+    })
+}
+
+fn normalize_format_spec(spec: &AudioFormatSpec) -> serde_json::Value {
+    serde_json::json!({
+        "codec": spec.codec,
+        "sample_rate": spec.sample_rate,
+        "channels": spec.channels,
+        "bit_depth": spec.bit_depth,
+    })
 }
 
 #[derive(Default)]
@@ -387,11 +440,28 @@ async fn run_session(args: &Args, client: ProtocolClient) -> serde_json::Value {
     let mut artwork = conn.artwork.attach(NullOutput);
     let _guard = conn.guard;
 
+    let format_sender = sender.clone();
     let player_task = async {
         let mut observed = PlayerObservation::default();
         while let Some(event) = player.recv().await {
             match event {
-                PlayerEvent::Start(config) => observed.stream = Some(config),
+                PlayerEvent::Start(config) => {
+                    observed.stream_start_count += 1;
+                    if observed.stream_start_count == 1 {
+                        observed.initial_format = Some(config.clone());
+                        if let Some(target) = format_preference_target(&args.scenario_id) {
+                            format_sender
+                                .set_player_format(target.clone())
+                                .await
+                                .map_err(|err| {
+                                    format!("Failed to report player format preference: {err}")
+                                })?;
+                            observed.requested_format = Some(target);
+                        }
+                    }
+                    observed.final_format = Some(config.clone());
+                    observed.stream = Some(config);
+                }
                 PlayerEvent::Audio(work) => {
                     let stream = observed
                         .stream
@@ -506,6 +576,26 @@ async fn run_session(args: &Args, client: ProtocolClient) -> serde_json::Value {
             "received_count": artwork.count,
             "received_sha256": (artwork.count > 0).then(|| hex_lower(&artwork.bytes.finalize())),
             "byte_count": artwork.byte_count,
+        });
+    } else if is_format_preference_scenario(&args.scenario_id) {
+        summary["stream"] = player
+            .stream
+            .as_ref()
+            .map(|stream| {
+                serde_json::json!({
+                    "codec": stream.codec,
+                    "sample_rate": stream.sample_rate,
+                    "channels": stream.channels,
+                    "bit_depth": stream.bit_depth,
+                    "codec_header": stream.codec_header,
+                })
+            })
+            .unwrap_or(serde_json::Value::Null);
+        summary["renegotiation"] = serde_json::json!({
+            "requested": player.requested_format.as_ref().map(normalize_format_spec),
+            "initial_format": player.initial_format.as_ref().map(normalize_stream_format),
+            "final_format": player.final_format.as_ref().map(normalize_stream_format),
+            "stream_start_count": player.stream_start_count,
         });
     } else {
         if player.chunk_count == 0 {
