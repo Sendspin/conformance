@@ -216,6 +216,30 @@ The sendspin-server-cpp server adapter takes `bound_us` from the stamp of the
 library's first write-completion trace entry after that state, which is
 `now_us()` as the write was handed to the kernel.
 
+## Applied server state evidence
+
+`server/state` metadata and color objects can carry a future `timestamp`, at
+which point the object only takes effect then; until it does, the object's wire
+receipt and the client's current state are different things. Client adapters
+that can observe both report them separately:
+
+- `metadata.received` and `controller.received_state` describe the wire: the
+  last object carried by a `server/state`, whether or not it has taken effect.
+- `metadata.applied` and `controller.applied` describe the client's applied
+  state: the snapshot a correct consumer displays or acts on, once the library
+  has applied any scheduling. Controller objects always apply immediately, so
+  for them the two can only differ in ordering, never in scheduling.
+
+Both are normalized with the same shape as the existing fields. `applied` is
+the last applied state the client observed before the connection ended, or
+`null` when none was applied. No verdict reads these fields today: the matrix
+scenarios only send immediately-effective state, where wire and applied
+observations coincide. They exist so a client whose only observation lane is
+raw receipt cannot pass as an applied-state consumer unnoticed, and so future
+scenarios with scheduled state have somewhere to read from. A client that
+triggers behavior from state — the controller scenarios' command — should do
+so from applied state, never from wire receipt.
+
 ## Protocol evidence contract
 
 Protocol scenarios are authoritative conformance tests, not audio-rendering tests. For

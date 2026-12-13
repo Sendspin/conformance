@@ -423,6 +423,13 @@ struct MessageObservation {
     server: Option<serde_json::Value>,
     metadata_update_count: usize,
     metadata: Option<serde_json::Value>,
+    metadata_first_object_state: Option<serde_json::Value>,
+    controller_state: Option<serde_json::Value>,
+}
+
+#[derive(Default)]
+struct AppliedObservation {
+    metadata: Option<serde_json::Value>,
     controller_state: Option<serde_json::Value>,
     sent_command: Option<serde_json::Value>,
 }
@@ -436,6 +443,7 @@ async fn run_session(args: &Args, client: ProtocolClient) -> serde_json::Value {
     let conn = client.split();
     let mut messages = conn.messages;
     let sender = conn.sender;
+    let mut server_state = conn.server_state;
     let mut player = conn.player.attach(NullOutput);
     let mut artwork = conn.artwork.attach(NullOutput);
     let _guard = conn.guard;
@@ -510,36 +518,58 @@ async fn run_session(args: &Args, client: ProtocolClient) -> serde_json::Value {
             if let Some(metadata) = state.metadata.as_ref() {
                 observed.metadata_update_count += 1;
                 observed.metadata = Some(normalize_metadata(metadata));
+                if observed.metadata_first_object_state.is_none() {
+                    observed.metadata_first_object_state = Some(serde_json::json!({
+                        "update_index": observed.metadata_update_count,
+                        "timestamp_us": metadata.timestamp,
+                    }));
+                }
             }
-            let Some(controller) = state.controller.as_ref() else {
-                continue;
-            };
-            observed.controller_state = Some(normalize_controller(controller));
-            if is_controller_scenario(&args.scenario_id)
-                && observed.sent_command.is_none()
-                && controller
-                    .supported_commands
-                    .contains(&args.controller_command)
-            {
-                let command: ControllerCommandType = serde_json::from_value(
-                    serde_json::Value::String(args.controller_command.clone()),
-                )
-                .map_err(|err| err.to_string())?;
-                sender
-                    .send_message(Message::ClientCommand(ClientCommand {
-                        controller: Some(ControllerCommand {
-                            command,
-                            volume: None,
-                            mute: None,
-                            position_ms: None,
-                            offset_ms: None,
-                        }),
-                    }))
-                    .await
+            if let Some(controller) = state.controller.as_ref() {
+                observed.controller_state = Some(normalize_controller(controller));
+            }
+        }
+        Ok::<_, String>(observed)
+    };
+    let applied_sender = sender.clone();
+    let applied_task = async {
+        let mut observed = AppliedObservation::default();
+        loop {
+            let snapshot = server_state.borrow_and_update().clone();
+            if snapshot.metadata.is_some() {
+                observed.metadata = snapshot.metadata.as_ref().map(normalize_metadata);
+            }
+            if let Some(controller) = snapshot.controller.as_ref() {
+                observed.controller_state = Some(normalize_controller(controller));
+                if is_controller_scenario(&args.scenario_id)
+                    && observed.sent_command.is_none()
+                    && controller
+                        .supported_commands
+                        .contains(&args.controller_command)
+                {
+                    let command: ControllerCommandType = serde_json::from_value(
+                        serde_json::Value::String(args.controller_command.clone()),
+                    )
                     .map_err(|err| err.to_string())?;
-                observed.sent_command = Some(serde_json::json!({
-                    "command": args.controller_command,
-                }));
+                    applied_sender
+                        .send_message(Message::ClientCommand(ClientCommand {
+                            controller: Some(ControllerCommand {
+                                command,
+                                volume: None,
+                                mute: None,
+                                position_ms: None,
+                                offset_ms: None,
+                            }),
+                        }))
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    observed.sent_command = Some(serde_json::json!({
+                        "command": args.controller_command,
+                    }));
+                }
+            }
+            if server_state.changed().await.is_err() {
+                break;
             }
         }
         Ok::<_, String>(observed)
@@ -547,15 +577,15 @@ async fn run_session(args: &Args, client: ProtocolClient) -> serde_json::Value {
 
     let timeout = Duration::from_secs_f64(args.timeout_seconds);
     let joined = tokio::time::timeout(timeout, async {
-        tokio::join!(player_task, artwork_task, message_task)
+        tokio::join!(player_task, artwork_task, message_task, applied_task)
     })
     .await;
-    let (player, artwork, messages) = match joined {
+    let (player, artwork, messages, applied) = match joined {
         Err(_) => return build_error_summary(args, "Timed out waiting for server disconnect"),
-        Ok((Err(reason), _, _)) | Ok((_, _, Err(reason))) => {
+        Ok((Err(reason), _, _, _)) | Ok((_, _, Err(reason), _)) | Ok((_, _, _, Err(reason))) => {
             return build_error_summary(args, &reason)
         }
-        Ok((Ok(player), artwork, Ok(messages))) => (player, artwork, messages),
+        Ok((Ok(player), artwork, Ok(messages), Ok(applied))) => (player, artwork, messages, applied),
     };
     let mut summary = base_summary(args, "ok", None);
     summary["server"] = messages.server.unwrap_or(serde_json::Value::Null);
@@ -563,11 +593,14 @@ async fn run_session(args: &Args, client: ProtocolClient) -> serde_json::Value {
         summary["metadata"] = serde_json::json!({
             "update_count": messages.metadata_update_count,
             "received": messages.metadata,
+            "first_object_state": messages.metadata_first_object_state,
+            "applied": applied.metadata,
         });
     } else if is_controller_scenario(&args.scenario_id) {
         summary["controller"] = serde_json::json!({
             "received_state": messages.controller_state,
-            "sent_command": messages.sent_command,
+            "sent_command": applied.sent_command,
+            "applied": applied.controller_state,
         });
     } else if is_artwork_scenario(&args.scenario_id) {
         summary["stream"] = artwork.stream.unwrap_or(serde_json::Value::Null);
