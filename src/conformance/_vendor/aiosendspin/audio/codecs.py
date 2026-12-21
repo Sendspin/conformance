@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import functools
 import logging
+import re
 import struct
 import types
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from conformance._vendor.aiosendspin.audio.format import (
@@ -161,6 +162,29 @@ class PcmPassthrough:
         self._last_input_timestamp_us = None
 
 
+def _open_flac_encoder(
+    sample_rate: int, av_format: str, av_layout: str, compression_level: str
+) -> av.AudioCodecContext:
+    av_module = _require_av()
+    encoder: av.AudioCodecContext = av_module.AudioCodecContext.create("flac", "w")
+    encoder.sample_rate = sample_rate
+    encoder.layout = av_layout
+    encoder.format = av_format
+    encoder.options = {"compression_level": compression_level}
+
+    with av_module.logging.Capture():
+        encoder.open()
+    return encoder
+
+
+@functools.lru_cache
+def _flac_block_samples(
+    sample_rate: int, av_format: str, av_layout: str, compression_level: str
+) -> int:
+    """Return the block size FFmpeg picks, read from an encoder opened only for that."""
+    return _open_flac_encoder(sample_rate, av_format, av_layout, compression_level).frame_size
+
+
 class FlacEncoder:
     """FLAC audio encoder transformer."""
 
@@ -190,9 +214,10 @@ class FlacEncoder:
         self._options = options or {}
         self._encoder: av.AudioCodecContext | None = None
         self._codec_header: bytes | None = None
-        self._av_format: str | None = None
-        self._av_layout: str | None = None
-        self._frame_stride: int = (bit_depth // 8) * channels
+        _, self._av_format, self._av_layout, av_bytes_per_sample = AudioFormat(
+            sample_rate=sample_rate, bit_depth=bit_depth, channels=channels
+        ).resolve_av_format()
+        self._frame_stride: int = av_bytes_per_sample * channels
         self._chunk_samples = int(sample_rate * chunk_duration_us / 1_000_000)
         self._buffer = bytearray()
         self._initialized = False
@@ -203,8 +228,16 @@ class FlacEncoder:
         self._chunks_encoded_total: int = 0
         self._last_input_timestamp_us: int | None = None
         self._dur_residue: int = 0
-        # Open now so frame_duration_us reports the block size FFmpeg picks.
-        self._ensure_initialized()
+        # FLAC selects its own block size.
+        # The encoder opens on first use, so an idle one holds no FFmpeg state.
+        if block_samples := _flac_block_samples(
+            sample_rate,
+            self._av_format,
+            self._av_layout,
+            self._options.get("compression_level", "5"),
+        ):
+            self._chunk_samples = block_samples
+            self._chunk_duration_us = block_samples * 1_000_000 // sample_rate
 
     @property
     def frame_duration_us(self) -> int:
@@ -223,9 +256,9 @@ class FlacEncoder:
 
     @property
     def pending_timestamp_us(self) -> int | None:
-        """Timestamp of the next output frame, or None if stream not started."""
+        """Timestamp of the next output frame, or None before any input."""
         if self._stream_start_timestamp_us is None:
-            return None
+            return self._first_input_timestamp_us
         cumulative_samples = self._output_frame_count * self._chunk_samples
         return self._stream_start_timestamp_us + (
             cumulative_samples * 1_000_000 // self._sample_rate
@@ -236,23 +269,12 @@ class FlacEncoder:
         if self._initialized:
             return
 
-        av = _require_av()
-        audio_format = AudioFormat(
-            sample_rate=self._sample_rate,
-            bit_depth=self._bit_depth,
-            channels=self._channels,
+        self._encoder = _open_flac_encoder(
+            self._sample_rate,
+            self._av_format,
+            self._av_layout,
+            self._options.get("compression_level", "5"),
         )
-        _, self._av_format, self._av_layout, av_bytes_per_sample = audio_format.resolve_av_format()
-        self._frame_stride = av_bytes_per_sample * self._channels
-
-        self._encoder = av.AudioCodecContext.create("flac", "w")
-        self._encoder.sample_rate = self._sample_rate
-        self._encoder.layout = self._av_layout
-        self._encoder.format = self._av_format
-        self._encoder.options = {"compression_level": self._options.get("compression_level", "5")}
-
-        with av.logging.Capture():
-            self._encoder.open()
 
         # FLAC selects its own block size.
         if self._encoder.frame_size:
@@ -332,6 +354,13 @@ class FlacEncoder:
                 self._output_frame_count += 1
 
         return frames
+
+    def _only_buffers(self, pcm_bytes: int) -> bool:
+        """Return True when process() would store this much PCM without encoding a block."""
+        return (
+            self._initialized
+            and len(self._buffer) + pcm_bytes < self._chunk_samples * self._frame_stride
+        )
 
     def flush(self) -> list[tuple[bytes, int]]:
         """Flush remaining buffered audio, padded with silence."""
@@ -428,14 +457,16 @@ class OpusEncoder:
 
     @property
     def lookahead_us(self) -> int:
-        """Encoder pre-skip, valid once the encoder has been initialized."""
+        """Encoder pre-skip."""
         return self._lookahead_us
 
     @property
     def pending_timestamp_us(self) -> int | None:
-        """Timestamp of the next output frame, or None if stream not started."""
+        """Timestamp of the next output frame, or None before any input."""
         if self._stream_start_timestamp_us is None:
-            return None
+            if self._first_input_timestamp_us is None:
+                return None
+            return self._first_input_timestamp_us - self._lookahead_us
         cumulative_samples = self._output_frame_count * self._chunk_samples
         return self._stream_start_timestamp_us + (
             cumulative_samples * 1_000_000 // self._sample_rate
@@ -541,26 +572,36 @@ class OpusEncoder:
 
         return frames
 
+    def _only_buffers(self, pcm_bytes: int) -> bool:
+        """Return True when process() would store this much PCM without encoding a block."""
+        return (
+            self._initialized
+            and len(self._buffer) + pcm_bytes < self._chunk_samples * self._frame_stride
+        )
+
     def flush(self) -> list[tuple[bytes, int]]:
-        """Flush remaining buffered audio, padded with silence."""
-        if not self._buffer:
+        """Flush remaining buffered audio and the encoder lookahead, padded with silence."""
+        if not self._buffer and self._output_frame_count == 0:
             return []
 
         self._ensure_initialized()
         chunk_size = self._chunk_samples * self._frame_stride
 
-        padding_needed = chunk_size - len(self._buffer)
-        self._buffer.extend(bytes(padding_needed))
-        chunk_pcm = bytes(self._buffer)
-        self._buffer.clear()
+        # The encoder holds back its internal delay, which can exceed the pre-skip,
+        # so follow the audio with a whole silent frame.
+        self._buffer.extend(bytes(-len(self._buffer) % chunk_size + chunk_size))
 
-        encoded = self._encode_chunk(chunk_pcm)
-        if encoded:
-            self._output_frame_count += 1
-            self._dur_residue += self._chunk_samples * 1_000_000
-            delta_us, self._dur_residue = divmod(self._dur_residue, self._sample_rate)
-            return [(encoded, delta_us)]
-        return []
+        frames: list[tuple[bytes, int]] = []
+        while self._buffer:
+            chunk_pcm = bytes(memoryview(self._buffer)[:chunk_size])
+            del self._buffer[:chunk_size]
+            encoded = self._encode_chunk(chunk_pcm)
+            if encoded:
+                self._output_frame_count += 1
+                self._dur_residue += self._chunk_samples * 1_000_000
+                delta_us, self._dur_residue = divmod(self._dur_residue, self._sample_rate)
+                frames.append((encoded, delta_us))
+        return frames
 
     def get_header(self) -> bytes | None:
         """Opus doesn't need a header for raw packets (player stream/start)."""
@@ -580,7 +621,6 @@ class OpusEncoder:
         self._first_input_timestamp_us = None
         self._chunks_encoded_total = 0
         self._last_input_timestamp_us = None
-        self._lookahead_us = 0
         self._dur_residue = 0
 
 
@@ -619,6 +659,96 @@ class PcmDecoder:
         return b""
 
 
+def _crc8_table() -> bytes:
+    table = bytearray(256)
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+        table[i] = crc
+    return bytes(table)
+
+
+_FLAC_CRC8 = _crc8_table()
+
+
+def _byte_class(accept: Callable[[int], bool]) -> bytes:
+    return b"[" + b"".join(re.escape(bytes([b])) for b in range(256) if accept(b)) + b"]"
+
+
+# A sync code followed by block size, rate, channel, sample size and number fields the
+# decoder accepts. Most sync codes in audio data fail this, which keeps them below the cap.
+_FLAC_SYNC = re.compile(
+    rb"\xff[\xf8\xf9](?="
+    + _byte_class(lambda b: b >> 4 != 0 and b & 0x0F != 15)
+    + _byte_class(lambda b: b >> 4 <= 10 and b >> 1 & 0x07 != 3 and not b & 0x01)
+    + _byte_class(lambda b: b & 0xC0 != 0x80 and b < 0xFE)
+    + rb")"
+)
+# Bits per sample for each frame header sample size code. Code 3 is reserved.
+_FLAC_SAMPLE_SIZES = (0, 8, 12, None, 16, 20, 24, 32)
+
+
+def _flac_chunk_samples(
+    data: bytes, *, max_blocksize: int, bits_per_sample: int, limit: int
+) -> int:
+    """
+    Sum the block sizes of the FLAC frame headers in ``data``, stopping once past ``limit``.
+
+    Every offset holding a header the decoder would accept counts, so the sum is never
+    below what decoding ``data`` produces. More than ``limit // 8`` sync codes also count as
+    past ``limit``: that is twice what frames of at least 16 samples need, which leaves room
+    for sync codes that occur by chance in audio data.
+    """
+    total = 0
+    end = len(data)
+    for candidates, match in enumerate(_FLAC_SYNC.finditer(data), 1):
+        pos = match.start()
+        if pos + 5 >= end:
+            break
+        if candidates > limit // 8:
+            return limit + 1
+        total += _flac_header_blocksize(data, pos, max_blocksize, bits_per_sample)
+        if total > limit:
+            return total
+    return total
+
+
+def _flac_header_blocksize(data: bytes, pos: int, max_blocksize: int, bits_per_sample: int) -> int:
+    """Return the block size of the FLAC frame header at a ``_FLAC_SYNC`` match, or 0 if not one."""
+    blocksize_code = data[pos + 2] >> 4
+    rate_code = data[pos + 2] & 0x0F
+    if _FLAC_SAMPLE_SIZES[data[pos + 3] >> 1 & 0x07] not in (0, bits_per_sample):
+        return 0
+    first = data[pos + 4]
+    # The frame or sample number is UTF-8 coded: its leading one bits give the byte count.
+    i = pos + 4 + max(1, 8 - (first ^ 0xFF).bit_length())
+    if any(byte & 0xC0 != 0x80 for byte in data[pos + 5 : i]):
+        return 0
+    if blocksize_code == 1:
+        blocksize = 192
+    elif blocksize_code <= 5:
+        blocksize = 576 << (blocksize_code - 2)
+    elif blocksize_code == 6:
+        blocksize = int.from_bytes(data[i : i + 1], "big") + 1
+        i += 1
+    elif blocksize_code == 7:
+        blocksize = int.from_bytes(data[i : i + 2], "big") + 1
+        i += 2
+    else:
+        blocksize = 256 << (blocksize_code - 8)
+    if rate_code == 12:
+        i += 1
+    elif rate_code in (13, 14):
+        i += 2
+    if i >= len(data) or blocksize > max_blocksize:
+        return 0
+    crc = 0
+    for byte in data[pos:i]:
+        crc = _FLAC_CRC8[crc ^ byte]
+    return blocksize if crc == data[i] else 0
+
+
 class _AvDecoder:
     """Decode audio to packed PCM at the declared format."""
 
@@ -638,6 +768,9 @@ class _AvDecoder:
         self._bit_depth = bit_depth
         self._sample_rate = sample_rate
         self._channels = channels
+
+        # libopus always decodes at 48 kHz.
+        self._input_rate = 48000 if codec_name == "libopus" else sample_rate
 
         self._ctx = av.CodecContext.create(codec_name, "r")
         self._ctx.sample_rate = sample_rate
@@ -661,6 +794,13 @@ class _AvDecoder:
         return header
 
     def _frames_to_pcm(self, frames: list[av.AudioFrame]) -> bytes:
+        # Reject frames the resampler would pass through without converting.
+        for frame in frames:
+            if frame.sample_rate != self._input_rate or frame.layout.nb_channels != self._channels:
+                raise ValueError(
+                    f"Decoded {frame.sample_rate} Hz with {frame.layout.nb_channels} channels, "
+                    f"expected {self._input_rate} Hz with {self._channels} channels"
+                )
         out = bytearray()
         for frame in frames:
             for resampled in self._resampler.resample(frame):

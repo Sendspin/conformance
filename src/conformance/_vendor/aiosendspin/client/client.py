@@ -6,31 +6,39 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import fields, replace
 
 from aiohttp import ClientSession, web
 
 from conformance._vendor.aiosendspin.audio.codecs import opus_available
 from conformance._vendor.aiosendspin.clock import Clock, RawMonotonicClock
-from conformance._vendor.aiosendspin.models.artwork import ArtworkChannel, ClientStateArtwork
+from conformance._vendor.aiosendspin.models.artwork import ArtworkStatePayload
 from conformance._vendor.aiosendspin.models.core import (
     DeviceInfo,
-    GroupUpdateServerPayload,
+    GroupUpdatePayload,
     ServerCommandPayload,
     ServerStatePayload,
+    StreamClearMessage,
     StreamStartMessage,
 )
-from conformance._vendor.aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
-from conformance._vendor.aiosendspin.models.source import ClientHelloSourceSupport
+from conformance._vendor.aiosendspin.models.player import (
+    ClientHelloPlayerSupport,
+    MultichannelGroup,
+    SupportedAudioFormat,
+    multichannel_group_violation,
+)
 from conformance._vendor.aiosendspin.models.types import (
     Activity,
     AudioCodec,
+    ClientLevelCommand,
     GoodbyeReason,
     MediaCommand,
     PairAbortReason,
     PairMethod,
     PlayerCommand,
     Roles,
+    SignalState,
+    SourceCommand,
 )
 from conformance._vendor.aiosendspin.models.visualizer import (
     ClientHelloVisualizerSupport,
@@ -41,11 +49,12 @@ from conformance._vendor.aiosendspin.noise.driver import HandshakeAbortedError
 from conformance._vendor.aiosendspin.noise.keys import Identity
 from conformance._vendor.aiosendspin.noise.session import NoiseCipherSuite
 from conformance._vendor.aiosendspin.noise.trust_store import ClientPairingStore, ResolvedPsk
-from conformance._vendor.aiosendspin.util import create_task
+from conformance._vendor.aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, create_task
 
 from .connection import DECODABLE_CODECS, UNSYNCED_PLAY_LEAD_US, SendspinConnection
 from .models import (
     AudioFormat,
+    ConnectionRejectedError,
     PairingCodeDisplay,
     PairingCodeSpeaker,
     PairingSupport,
@@ -75,6 +84,21 @@ def _validate_decodable_formats(player_support: ClientHelloPlayerSupport) -> Non
         )
 
 
+def _warn_if_long_source_name(name: str) -> None:
+    """Warn that servers get an input name over 64 bytes in UTF-8 truncated."""
+    if len(name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+        logger.warning(
+            "Source name is over %d bytes in UTF-8, servers get it truncated",
+            FRIENDLY_NAME_MAX_BYTES,
+        )
+
+
+def _check_multichannel_group(group: MultichannelGroup) -> None:
+    """Reject a multichannel group outside the spec's limits."""
+    if (violation := multichannel_group_violation(group)) is not None:
+        raise ValueError(f"multichannel_group {violation}")
+
+
 # Callback invoked when server state metadata becomes current, or with None when
 # a server/activate removed the metadata role and its state was discarded.
 MetadataCallback = Callable[[ServerStatePayload | None], None]
@@ -83,7 +107,7 @@ MetadataCallback = Callable[[ServerStatePayload | None], None]
 ScheduledMetadataCallback = Callable[[ServerStatePayload], None]
 
 # Callback invoked when group state updates are received.
-GroupUpdateCallback = Callable[[GroupUpdateServerPayload], None]
+GroupUpdateCallback = Callable[[GroupUpdatePayload], None]
 
 # Callback invoked when controller state updates are received, or with None when
 # a server/activate removed the controller role and its state was discarded.
@@ -106,9 +130,11 @@ StreamStartCallback = Callable[[StreamStartMessage], None]
 StreamEndCallback = Callable[[list[str] | None], None]
 
 # Callback invoked when stream buffers should be cleared (e.g., seek operation).
-# Receives list of roles to clear, or None if all roles should be cleared.
-# Buffered data MUST be cleared for those roles, also while unavailable.
-StreamClearCallback = Callable[[list[str] | None], None]
+# Receives the stream/clear message. Its payload.roles are the roles to clear, or None for all
+# active player and visualizer streams. Its payload.from_timestamp is the server timestamp in
+# microseconds from which to clear, or None to clear all buffered data.
+# The buffered data from that time on MUST be cleared as each role defines, also while unavailable.
+StreamClearCallback = Callable[[StreamClearMessage], None]
 
 # Callback invoked with (server_timestamp_us, audio_data, format, send_ahead) when audio
 # chunks arrive. Audio data is the unchanged payload in the negotiated codec.
@@ -116,6 +142,9 @@ AudioChunkCallback = Callable[[int, bytes, AudioFormat, int], None]
 
 # Callback invoked when the client disconnects from the server.
 DisconnectCallback = Callable[[], None]
+
+# Callback invoked with the client/goodbye reason sent, or None, when the connection ends.
+ConnectionEndedCallback = Callable[[GoodbyeReason | None], None]
 
 # Callback invoked with the abort reason when a non-closing pairing attempt ends.
 PairingAbortCallback = Callable[[PairAbortReason], None]
@@ -125,6 +154,16 @@ ServerCommandCallback = Callable[[ServerCommandPayload], None]
 
 # Callback invoked with the new output delay in milliseconds whenever it changes.
 OutputDelayCallback = Callable[[float], None]
+
+# Callback invoked with the new client name whenever it changes.
+ClientNameCallback = Callable[[str], None]
+
+# Callback invoked with the new multichannel group, or None once removed, whenever it changes.
+MultichannelGroupCallback = Callable[[MultichannelGroup | None], None]
+
+# Callback invoked with the new input name of the source, or None once removed, whenever it
+# changes.
+SourceNameCallback = Callable[[str | None], None]
 
 # Callback invoked when visualizer frames are received. Beat events are
 # delivered through the same callback as a `VisualizerFrame` carrying
@@ -148,7 +187,18 @@ class SendspinClient:
     their respective roles are enabled.
 
     Player embedders MUST persist the output delay across restarts, using
-    ``add_output_delay_listener()``, and pass it back as ``output_delay_ms``.
+    ``add_output_delay_listener()``, and pass it back as ``output_delay_ms``. Embedders
+    MUST persist these the same way when they offer the command that sets them:
+
+    - the name (``set_name``): ``add_client_name_listener()``, passed back as
+      ``client_name``
+    - the multichannel group (``set_multichannel_group``):
+      ``add_multichannel_group_listener()``, passed back as ``multichannel_group``
+    - the input name of the source (its ``set_name``): ``add_source_name_listener()``,
+      passed back as ``source_name``
+
+    While the client holds a pairing record, it offers ``set_output_delay``, ``set_name``,
+    ``set_multichannel_group`` and the source's ``set_name`` only on paired sessions.
     """
 
     _identity: Identity
@@ -163,14 +213,12 @@ class SendspinClient:
     """List of roles this client supports."""
     _player_support: ClientHelloPlayerSupport | None
     """Player capabilities (only set if PLAYER role is supported)."""
-    _artwork_state: ClientStateArtwork | None
+    _artwork_state: ArtworkStatePayload | None
     """Artwork channels reported via client/state (only set if ARTWORK role is supported)."""
     _visualizer_support: ClientHelloVisualizerSupport | None
     """Visualizer capabilities (only set if VISUALIZER role is supported)."""
     _visualizer_state: VisualizerStatePayload | None
     """Visualizer stream configuration reported via client/state."""
-    _source_support: ClientHelloSourceSupport | None
-    """Source capabilities."""
     _session: ClientSession | None
     """Optional aiohttp ClientSession for WebSocket connection."""
 
@@ -189,6 +237,12 @@ class SendspinClient:
     """Reported minimum ongoing buffer duration in microseconds."""
     _preferred_format: SupportedAudioFormat | None = None
     """Player format preference reported via client/state."""
+    _source_signal: SignalState = SignalState.ABSENT
+    """Source signal reported via client/state while the source role is active."""
+    _source_name: str | None = None
+    """Input name reported via client/state while the source role is active."""
+    _multichannel_group: MultichannelGroup | None = None
+    """Multichannel group reported in the client/state player object."""
 
     _admitted_connection: SendspinConnection | None = None
     """The currently-admitted connection (at most one), if any."""
@@ -237,12 +291,20 @@ class SendspinClient:
     """Callbacks invoked when audio chunks are received."""
     _disconnect_callbacks: list[DisconnectCallback]
     """Callbacks invoked when the client disconnects."""
+    _connection_ended_callbacks: list[ConnectionEndedCallback]
+    """Callbacks invoked with the goodbye reason when the client disconnects."""
     _pairing_abort_callbacks: list[PairingAbortCallback]
     """Callbacks invoked when a non-closing pairing attempt ends with an abort reason."""
     _server_command_callbacks: list[ServerCommandCallback]
     """Callbacks invoked when server sends player commands."""
     _output_delay_callbacks: list[OutputDelayCallback]
     """Callbacks invoked when the output delay changes."""
+    _client_name_callbacks: list[ClientNameCallback]
+    """Callbacks invoked when the client name changes."""
+    _multichannel_group_callbacks: list[MultichannelGroupCallback]
+    """Callbacks invoked when the multichannel group changes."""
+    _source_name_callbacks: list[SourceNameCallback]
+    """Callbacks invoked when the input name of the source changes."""
     _visualizer_callbacks: list[VisualizerCallback]
     """Callbacks invoked when visualizer frames are received (beats included)."""
     _artwork_callbacks: list[ArtworkCallback]
@@ -256,6 +318,10 @@ class SendspinClient:
     """Initial mute state for player role."""
     _state_supported_commands: list[PlayerCommand]
     """Commands advertised in client/state messages."""
+    _client_supported_commands: list[ClientLevelCommand]
+    """Client-level commands advertised in client/state messages."""
+    _source_supported_commands: list[SourceCommand]
+    """Source commands besides start and stop advertised in client/state messages."""
 
     def __init__(  # noqa: PLR0913, PLR0915
         self,
@@ -266,10 +332,9 @@ class SendspinClient:
         pairing_store: ClientPairingStore,
         device_info: DeviceInfo | None = None,
         player_support: ClientHelloPlayerSupport | None = None,
-        artwork_channels: Sequence[ArtworkChannel] | None = None,
+        artwork_state: ArtworkStatePayload | None = None,
         visualizer_support: ClientHelloVisualizerSupport | None = None,
         visualizer_state: VisualizerStatePayload | None = None,
-        source_support: ClientHelloSourceSupport | None = None,
         session: ClientSession | None = None,
         output_delay_ms: float = 0.0,
         required_lead_time_ms: float = 250.0,
@@ -277,6 +342,10 @@ class SendspinClient:
         initial_volume: int = 100,
         initial_muted: bool = False,
         state_supported_commands: list[PlayerCommand] | None = None,
+        client_supported_commands: list[ClientLevelCommand] | None = None,
+        multichannel_group: MultichannelGroup | None = None,
+        source_name: str | None = None,
+        source_supported_commands: list[SourceCommand] | None = None,
         pairing_support: PairingSupport | None = None,
         clock: Clock | None = None,
         cipher_suite: NoiseCipherSuite = NoiseCipherSuite.CHACHAPOLY,
@@ -286,6 +355,18 @@ class SendspinClient:
         self._client_id = identity.peer_id
         self._client_name = client_name
         self._device_info = device_info
+        hello_strings = {"name": client_name}
+        if device_info is not None:
+            hello_strings |= {
+                f"device_info.{f.name}": getattr(device_info, f.name) for f in fields(device_info)
+            }
+        for field, value in hello_strings.items():
+            if value is not None and len(value.encode()) > FRIENDLY_NAME_MAX_BYTES:
+                logger.warning(
+                    "Client %s is over %d bytes in UTF-8, servers get it truncated",
+                    field,
+                    FRIENDLY_NAME_MAX_BYTES,
+                )
         self._roles = list(roles)
         self._pairing_store = pairing_store
         self._pairing_support = pairing_support
@@ -303,9 +384,9 @@ class SendspinClient:
 
         # Validate and store artwork channels
         if Roles.ARTWORK in self._roles:
-            if artwork_channels is None:
-                raise ValueError("artwork_channels is required when ARTWORK role is specified")
-            self._artwork_state = ClientStateArtwork(channels=list(artwork_channels))
+            if artwork_state is None:
+                raise ValueError("artwork_state is required when ARTWORK role is specified")
+            self._artwork_state = ArtworkStatePayload(channels=list(artwork_state.channels))
         else:
             self._artwork_state = None
 
@@ -326,12 +407,6 @@ class SendspinClient:
             self._visualizer_support = None
             self._visualizer_state = None
 
-        if Roles.SOURCE in self._roles:
-            if source_support is None:
-                raise ValueError("source_support is required when SOURCE role is specified")
-            self._source_support = source_support
-        else:
-            self._source_support = None
         self._session = session
         self._owns_session = session is None
         self._loop = asyncio.get_running_loop()
@@ -348,6 +423,17 @@ class SendspinClient:
         self._state_supported_commands: list[PlayerCommand] = list(
             dict.fromkeys([*(hello_commands or []), *(state_supported_commands or [])])
         )
+        self._client_supported_commands = list(client_supported_commands or [])
+        self._client_name_callbacks = []
+        if multichannel_group is not None:
+            _check_multichannel_group(multichannel_group)
+        self._multichannel_group = multichannel_group
+        self._multichannel_group_callbacks = []
+        if source_name is not None:
+            _warn_if_long_source_name(source_name)
+        self._source_name = source_name or None
+        self._source_supported_commands = list(source_supported_commands or [])
+        self._source_name_callbacks = []
 
         self._provisional_connections = set()
         self._open_connections = set()
@@ -367,6 +453,7 @@ class SendspinClient:
         self._stream_clear_callbacks = []
         self._audio_chunk_callbacks = []
         self._disconnect_callbacks = []
+        self._connection_ended_callbacks = []
         self._pairing_abort_callbacks = []
         self._server_command_callbacks = []
         self._visualizer_callbacks = []
@@ -390,6 +477,25 @@ class SendspinClient:
         """Human-readable name for this client."""
         return self._client_name
 
+    async def set_client_name(self, name: str) -> None:
+        """Rename this client and report the new name to the server.
+
+        Servers get at most 64 bytes of the name in UTF-8: in client/state while the client
+        offers a client-level command, and in client/hello from the next connection.
+        """
+        if len(name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+            logger.warning(
+                "Client name is over %d bytes in UTF-8, servers get it truncated",
+                FRIENDLY_NAME_MAX_BYTES,
+            )
+        if name == self._client_name:
+            return
+        self._client_name = name
+        self._notify_client_name_callback(name)
+        connection = self._admitted_connection
+        if connection is not None and connection.connected:
+            await connection.send_client_level_state()
+
     @property
     def device_info(self) -> DeviceInfo | None:
         """Optional device information."""
@@ -406,7 +512,7 @@ class SendspinClient:
         return self._player_support
 
     @property
-    def artwork_state(self) -> ClientStateArtwork | None:
+    def artwork_state(self) -> ArtworkStatePayload | None:
         """Artwork channels reported via client/state (only set if ARTWORK role is supported)."""
         return self._artwork_state
 
@@ -419,11 +525,6 @@ class SendspinClient:
     def visualizer_state(self) -> VisualizerStatePayload | None:
         """Visualizer stream configuration reported via client/state."""
         return self._visualizer_state
-
-    @property
-    def source_support(self) -> ClientHelloSourceSupport | None:
-        """Source capabilities."""
-        return self._source_support
 
     def create_source_capture(self, audio_format: SupportedAudioFormat) -> SourceCapture:
         """
@@ -452,11 +553,6 @@ class SendspinClient:
             )
             audio_format = replace(audio_format, codec=fallback)
         return SourceCapture(self, self._admitted_connection, audio_format)
-
-    @property
-    def admission_lock(self) -> asyncio.Lock:
-        """Lock serializing connection admission and pairing-config writes."""
-        return self._admission_lock
 
     @property
     def pairing_store(self) -> ClientPairingStore:
@@ -528,12 +624,12 @@ class SendspinClient:
         deadline = self._pairing_window_deadline
         return deadline is not None and self._loop.time() < deadline
 
-    def pairing_window_admits(self, connection: SendspinConnection) -> bool:
+    def _pairing_window_admits(self, connection: SendspinConnection) -> bool:
         """Whether an open pairing window admits an attempt on ``connection``."""
         owner = self._pairing_window_connection
         return self.pairing_window_open and (owner is None or owner is connection)
 
-    async def await_pairing_window(self, connection: SendspinConnection) -> None:
+    async def _await_pairing_window(self, connection: SendspinConnection) -> None:
         """Wait until a pairing window admits an attempt on ``connection``, binding it there.
 
         Prompts for a gesture meanwhile.
@@ -556,12 +652,12 @@ class SendspinClient:
 
     def _claim_pairing_window(self, connection: SendspinConnection) -> bool:
         """Bind an admitting pairing window to ``connection``, reporting whether one admits it."""
-        if not self.pairing_window_admits(connection):
+        if not self._pairing_window_admits(connection):
             return False
         self._pairing_window_connection = connection
         return True
 
-    def record_pairing_window_attempt(
+    def _record_pairing_window_attempt(
         self,
         connection: SendspinConnection,
         *,
@@ -662,6 +758,11 @@ class SendspinClient:
         return self._state_supported_commands
 
     @property
+    def client_supported_commands(self) -> list[ClientLevelCommand]:
+        """Client-level commands advertised in client/state."""
+        return self._client_supported_commands
+
+    @property
     def loop(self) -> asyncio.AbstractEventLoop:
         """Event loop for this client."""
         return self._loop
@@ -726,7 +827,7 @@ class SendspinClient:
             return
         self._output_delay_us = delay_us
         logger.info("Set output delay to %.1f ms", self.output_delay_ms)
-        self.notify_output_delay_callback(delay_us / 1_000.0)
+        self._notify_output_delay_callback(delay_us / 1_000.0)
 
     @property
     def required_lead_time_ms(self) -> float:
@@ -751,11 +852,11 @@ class SendspinClient:
         return self._min_buffer_us / 1_000.0
 
     def set_min_buffer_ms(self, buffer_ms: float) -> None:
-        """Update the minimum ongoing buffer duration reported via client/state.
+        """Update the minimum ongoing buffer reported via client/state, clamped to 0-5000 ms.
 
         If changing frequently, the caller must debounce to only report sustained shifts.
         """
-        buffer_ms = max(0.0, min(30000.0, buffer_ms))
+        buffer_ms = max(0.0, min(5000.0, buffer_ms))
         buffer_us = round(buffer_ms * 1_000.0)
         if buffer_us == self._min_buffer_us:
             return
@@ -784,20 +885,94 @@ class SendspinClient:
         if connection is not None and connection.connected:
             await connection.send_full_player_state()
 
-    async def set_artwork_channels(self, channels: Sequence[ArtworkChannel]) -> None:
+    @property
+    def multichannel_group(self) -> MultichannelGroup | None:
+        """Return the multichannel group reported in the client/state player object."""
+        return self._multichannel_group
+
+    async def set_multichannel_group(self, group: MultichannelGroup | None) -> None:
+        """Set or remove the multichannel group and report it to the server.
+
+        Raises ValueError when the PLAYER role is not specified, or when `group` breaks
+        the spec's limits.
+        """
+        if Roles.PLAYER not in self._roles:
+            raise ValueError("PLAYER role is not specified")
+        if group is not None:
+            _check_multichannel_group(group)
+        if group == self._multichannel_group:
+            return
+        self._multichannel_group = group
+        self._notify_multichannel_group_callback(group)
+        connection = self._admitted_connection
+        if connection is not None and connection.connected:
+            await connection.send_full_player_state()
+
+    async def set_artwork_state(self, state: ArtworkStatePayload) -> None:
         """Set the artwork channel configuration and report it to the server.
 
-        Array index is the channel number; a channel past the end is not streamed.
+        The index in `state.channels` is the channel number, and a channel past the end is
+        not streamed.
 
-        Raises ValueError when the ARTWORK role is not specified or `channels` does not
-        have 1-4 entries.
+        Raises ValueError when the ARTWORK role is not specified.
         """
         if Roles.ARTWORK not in self._roles:
             raise ValueError("ARTWORK role is not specified")
-        self._artwork_state = ClientStateArtwork(channels=list(channels))
+        self._artwork_state = ArtworkStatePayload(channels=list(state.channels))
         connection = self._admitted_connection
         if connection is not None and connection.connected:
             await connection.send_artwork_state()
+
+    @property
+    def source_signal(self) -> SignalState:
+        """Source signal reported via client/state while the source role is active."""
+        return self._source_signal
+
+    async def set_source_signal(self, signal: SignalState) -> None:
+        """Set whether the source has input audio to offer and report it to the server.
+
+        Can be called at any time. The value is kept across reconnects and reported in every
+        client/state while the source role is active.
+
+        Raises ValueError when the SOURCE role is not specified.
+        """
+        if Roles.SOURCE not in self._roles:
+            raise ValueError("SOURCE role is not specified")
+        self._source_signal = signal
+        connection = self._admitted_connection
+        if connection is not None and connection.connected:
+            await connection.send_source_state()
+
+    @property
+    def source_name(self) -> str | None:
+        """Input name reported via client/state while the source role is active."""
+        return self._source_name
+
+    @property
+    def source_supported_commands(self) -> list[SourceCommand]:
+        """Source commands besides start and stop advertised in client/state."""
+        return self._source_supported_commands
+
+    async def set_source_name(self, name: str | None) -> None:
+        """Name the input, or remove its name with None, and report it to the server.
+
+        The value is kept across reconnects and reported in every client/state while the
+        source role is active; servers get at most 64 bytes of it in UTF-8.
+
+        Raises ValueError when the SOURCE role is not specified.
+        """
+        if Roles.SOURCE not in self._roles:
+            raise ValueError("SOURCE role is not specified")
+        name = name or None
+        if name is not None:
+            _warn_if_long_source_name(name)
+        if name == self._source_name:
+            return
+        self._source_name = name
+        self._notify_source_name_callback(name)
+        connection = self._admitted_connection
+        if connection is not None and connection.connected:
+            await connection.send_source_state()
 
     async def set_visualizer_state(self, state: VisualizerStatePayload) -> None:
         """Set the requested visualizer stream configuration and report it to the server.
@@ -821,10 +996,11 @@ class SendspinClient:
 
         The user explicitly chose this server, so the new connection is admitted
         unconditionally — an explicit switch — unless it relies on unpaired access the
-        client no longer admits, which raises ``RuntimeError``. Also raises ``RuntimeError``,
-        before dialing, when the open connections already fill every slot below the pairing
-        store's record capacity. Returns once admitted; the reader and time-sync loops, and
-        any pairing attempt the server requests, then run in the background.
+        client no longer admits, which raises ``ConnectionRejectedError``, as does a refused
+        ``server/activate``. Also raises ``RuntimeError``, before dialing, when the open
+        connections already fill every slot below the pairing store's record capacity. Returns
+        once admitted; the reader and time-sync loops, and any pairing attempt the server
+        requests, then run in the background.
         """
         connection = SendspinConnection(self)
         if not self._claim_connection_slot(connection):
@@ -847,7 +1023,7 @@ class SendspinClient:
             finally:
                 self._end_admission(connection)
             if refused:
-                raise RuntimeError("server activation rejected (pairing_required)")  # noqa: TRY301
+                raise ConnectionRejectedError(GoodbyeReason.PAIRING_REQUIRED)  # noqa: TRY301
             if not admitted:
                 raise RuntimeError("connection closed before admission")  # noqa: TRY301
             await connection.start()
@@ -915,20 +1091,20 @@ class SendspinClient:
         admitted = self._admitted_connection
         if admitted is not None:
             await admitted.send_goodbye(reason)
-            await admitted.disconnect()  # on_connection_closed fires the disconnect callback
+            await admitted.disconnect()  # _on_connection_closed fires the disconnect callback
         else:
-            self.notify_disconnect_callback()
+            self._notify_disconnect_callback(None)
         if self._owns_session and self._session is not None:
             await self._session.close()
             self._session = None
 
     # --- Connection admission ---
 
-    def has_connection_slot(self, connection: SendspinConnection) -> bool:
+    def _has_connection_slot(self, connection: SendspinConnection) -> bool:
         """Whether ``connection`` holds one of the capped open-connection slots."""
         return connection in self._open_connections
 
-    def protected_psk_ids(self) -> set[str]:
+    def _protected_psk_ids(self) -> set[str]:
         """Return the ``psk_id``s of the pairing records backing open connections.
 
         Connections still being brought up count, including those over the limit.
@@ -1007,7 +1183,7 @@ class SendspinClient:
             await previous.disconnect()
         return True
 
-    async def note_playback_activity(self, connection: SendspinConnection) -> None:
+    async def _note_playback_activity(self, connection: SendspinConnection) -> None:
         """Record the admitted server as last-playback when it carries the playback activity."""
         if connection is self._admitted_connection:
             await self._record_last_playback(connection)
@@ -1048,20 +1224,20 @@ class SendspinClient:
             else:
                 await connection.send_goodbye(reason)
 
-    def on_connection_closed(self, connection: SendspinConnection) -> None:
+    def _on_connection_closed(self, connection: SendspinConnection) -> None:
         """Report a disconnect only when the admitted connection (not a provisional one) closes."""
         self._provisional_connections.discard(connection)
         self._open_connections.discard(connection)
         # A record a re-pairing replaced is kept only while a connection still used it.
         create_task(
-            self._pairing_store.remove_superseded_records(protected=self.protected_psk_ids()),
+            self._pairing_store.remove_superseded_records(protected=self._protected_psk_ids()),
             loop=self._loop,
         )
         if self._pairing_window_connection is connection:
             self.close_pairing_window()
         if self._admitted_connection is connection:
             self._admitted_connection = None
-            self.notify_disconnect_callback()
+            self._notify_disconnect_callback(connection.goodbye_reason)
 
     # --- Outbound protocol ---
 
@@ -1163,9 +1339,9 @@ class SendspinClient:
     def current_track_position(self) -> int | None:
         """Return the playback position in milliseconds as of now, or None when unknown.
 
-        The position is extrapolated from the progress in the latest metadata received,
-        including metadata whose timestamp is still in the future. Returns None while not
-        connected, without progress, or before time synchronization has converged.
+        The position is extrapolated from the progress in the current metadata, never from
+        scheduled metadata. Returns None while not connected, without progress, or before time
+        synchronization has converged.
         """
         if self._admitted_connection is None:
             return None
@@ -1306,10 +1482,17 @@ class SendspinClient:
     def add_stream_clear_listener(self, callback: StreamClearCallback) -> Callable[[], None]:
         """Add a listener for stream clear events.
 
-        The callback receives the roles to clear, or ``None`` for all. When the player
-        role is included, the embedder MUST drop all buffered audio and continue with
-        chunks received after the clear. Stream clear keeps arriving while the client
-        reports unavailable and MUST be handled then too.
+        The callback receives the ``stream/clear`` message. Its ``payload.roles`` are the roles
+        to clear, or ``None`` for all active player and visualizer streams, and its
+        ``payload.from_timestamp`` is the server time in microseconds to clear from. For those
+        roles, the embedder MUST drop the buffered chunks with a timestamp at or after
+        ``from_timestamp``, keep the earlier ones, and continue with data received after the
+        clear. Audio from that time on that the audio backend can no longer drop still
+        plays, and the embedder MUST then drop the audio received after the clear up to
+        where it ends. The first chunk after the clear can start earlier than chunks
+        received before it. When ``from_timestamp`` is ``None``, it MUST drop all buffered
+        data. Stream clear keeps arriving while the client reports unavailable and MUST be
+        handled then too.
 
         Returns:
             A function that removes this listener when called.
@@ -1364,6 +1547,25 @@ class SendspinClient:
             else None
         )
 
+    def add_connection_ended_listener(
+        self, callback: ConnectionEndedCallback
+    ) -> Callable[[], None]:
+        """Add a listener for disconnect events that receives the goodbye reason.
+
+        It fires whenever the disconnect listeners fire, with the ``client/goodbye`` reason
+        this client sent, or None when the connection ended without one. A dial that
+        ``connect`` refuses raises ``ConnectionRejectedError`` instead.
+
+        Returns:
+            A function that removes this listener when called.
+        """
+        self._connection_ended_callbacks.append(callback)
+        return lambda: (
+            self._connection_ended_callbacks.remove(callback)
+            if callback in self._connection_ended_callbacks
+            else None
+        )
+
     def add_pairing_abort_listener(self, callback: PairingAbortCallback) -> Callable[[], None]:
         """Add a listener for non-closing pairing aborts.
 
@@ -1407,6 +1609,56 @@ class SendspinClient:
         return lambda: (
             self._output_delay_callbacks.remove(callback)
             if callback in self._output_delay_callbacks
+            else None
+        )
+
+    def add_client_name_listener(self, callback: ClientNameCallback) -> Callable[[], None]:
+        """Add a listener for client name changes, local or server-set.
+
+        The callback receives the new name. Persist it and pass it back as ``client_name``
+        on the next start.
+
+        Returns:
+            A function that removes this listener when called.
+        """
+        self._client_name_callbacks.append(callback)
+        return lambda: (
+            self._client_name_callbacks.remove(callback)
+            if callback in self._client_name_callbacks
+            else None
+        )
+
+    def add_multichannel_group_listener(
+        self, callback: MultichannelGroupCallback
+    ) -> Callable[[], None]:
+        """Add a listener for multichannel group changes, local or server-set.
+
+        The callback receives the new multichannel group, or None once it is removed.
+        Persist it and pass it back as ``multichannel_group`` on the next start.
+
+        Returns:
+            A function that removes this listener when called.
+        """
+        self._multichannel_group_callbacks.append(callback)
+        return lambda: (
+            self._multichannel_group_callbacks.remove(callback)
+            if callback in self._multichannel_group_callbacks
+            else None
+        )
+
+    def add_source_name_listener(self, callback: SourceNameCallback) -> Callable[[], None]:
+        """Add a listener for changes of the input name of the source, local or server-set.
+
+        The callback receives the new name, or None once it is removed. Persist it and pass
+        it back as ``source_name`` on the next start.
+
+        Returns:
+            A function that removes this listener when called.
+        """
+        self._source_name_callbacks.append(callback)
+        return lambda: (
+            self._source_name_callbacks.remove(callback)
+            if callback in self._source_name_callbacks
             else None
         )
 
@@ -1455,7 +1707,7 @@ class SendspinClient:
 
     # --- Listener dispatch ---
 
-    def notify_metadata_callback(self, payload: ServerStatePayload | None) -> None:
+    def _notify_metadata_callback(self, payload: ServerStatePayload | None) -> None:
         """Dispatch current metadata, or None on discard, to the listeners."""
         for callback in list(self._metadata_callbacks):
             try:
@@ -1463,7 +1715,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in metadata callback %s", callback)
 
-    def notify_scheduled_metadata(self, payload: ServerStatePayload) -> None:
+    def _notify_scheduled_metadata(self, payload: ServerStatePayload) -> None:
         """Dispatch a server/state with scheduled metadata to the registered listeners."""
         for callback in list(self._scheduled_metadata_callbacks):
             try:
@@ -1471,7 +1723,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in scheduled metadata callback %s", callback)
 
-    def notify_group_callback(self, payload: GroupUpdateServerPayload) -> None:
+    def _notify_group_callback(self, payload: GroupUpdatePayload) -> None:
         """Dispatch a group/update to the registered listeners."""
         for callback in list(self._group_callbacks):
             try:
@@ -1479,7 +1731,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in group callback %s", callback)
 
-    def notify_controller_callback(self, payload: ServerStatePayload | None) -> None:
+    def _notify_controller_callback(self, payload: ServerStatePayload | None) -> None:
         """Dispatch a server/state, or None on discard, to the controller listeners."""
         for callback in list(self._controller_callbacks):
             try:
@@ -1487,7 +1739,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in controller callback %s", callback)
 
-    def notify_color_callback(self, payload: ServerStatePayload | None) -> None:
+    def _notify_color_callback(self, payload: ServerStatePayload | None) -> None:
         """Dispatch current color, or None on discard, to the listeners."""
         for callback in list(self._color_callbacks):
             try:
@@ -1495,7 +1747,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in color callback %s", callback)
 
-    def notify_scheduled_color(self, payload: ServerStatePayload) -> None:
+    def _notify_scheduled_color(self, payload: ServerStatePayload) -> None:
         """Dispatch a server/state with scheduled color to the registered listeners."""
         for callback in list(self._scheduled_color_callbacks):
             try:
@@ -1503,7 +1755,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in scheduled color callback %s", callback)
 
-    def notify_stream_start(self, message: StreamStartMessage) -> None:
+    def _notify_stream_start(self, message: StreamStartMessage) -> None:
         """Dispatch a stream/start to the registered listeners."""
         for callback in list(self._stream_start_callbacks):
             try:
@@ -1511,7 +1763,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in stream start callback %s", callback)
 
-    def notify_stream_end(self, roles: list[str] | None) -> None:
+    def _notify_stream_end(self, roles: list[str] | None) -> None:
         """Dispatch a stream/end to the registered listeners."""
         for callback in list(self._stream_end_callbacks):
             try:
@@ -1519,23 +1771,28 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in stream end callback %s", callback)
 
-    def notify_stream_clear(self, roles: list[str] | None) -> None:
+    def _notify_stream_clear(self, message: StreamClearMessage) -> None:
         """Dispatch a stream/clear to the registered listeners."""
         for callback in list(self._stream_clear_callbacks):
             try:
-                callback(roles)
+                callback(message)
             except Exception:
                 logger.exception("Error in stream clear callback %s", callback)
 
-    def notify_disconnect_callback(self) -> None:
+    def _notify_disconnect_callback(self, goodbye_reason: GoodbyeReason | None) -> None:
         """Dispatch a disconnect to the registered listeners."""
         for callback in list(self._disconnect_callbacks):
             try:
                 callback()
             except Exception:
                 logger.exception("Error in disconnect callback %s", callback)
+        for ended_callback in list(self._connection_ended_callbacks):
+            try:
+                ended_callback(goodbye_reason)
+            except Exception:
+                logger.exception("Error in connection ended callback %s", ended_callback)
 
-    def notify_pairing_abort_callback(self, reason: PairAbortReason) -> None:
+    def _notify_pairing_abort_callback(self, reason: PairAbortReason) -> None:
         """Dispatch a non-closing pairing abort to the registered listeners."""
         for callback in list(self._pairing_abort_callbacks):
             try:
@@ -1543,7 +1800,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in pairing abort callback %s", callback)
 
-    def notify_server_command_callback(self, payload: ServerCommandPayload) -> None:
+    def _notify_server_command_callback(self, payload: ServerCommandPayload) -> None:
         """Dispatch a server/command to the registered listeners."""
         for callback in list(self._server_command_callbacks):
             try:
@@ -1551,7 +1808,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in server command callback %s", callback)
 
-    def notify_output_delay_callback(self, delay_ms: float) -> None:
+    def _notify_output_delay_callback(self, delay_ms: float) -> None:
         """Dispatch an output delay change to the registered listeners."""
         for callback in list(self._output_delay_callbacks):
             try:
@@ -1559,7 +1816,31 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in output delay callback %s", callback)
 
-    def notify_visualizer_callbacks(self, frames: list[VisualizerFrame]) -> None:
+    def _notify_client_name_callback(self, name: str) -> None:
+        """Dispatch a client name change to the registered listeners."""
+        for callback in list(self._client_name_callbacks):
+            try:
+                callback(name)
+            except Exception:
+                logger.exception("Error in client name callback %s", callback)
+
+    def _notify_multichannel_group_callback(self, group: MultichannelGroup | None) -> None:
+        """Dispatch a multichannel group change to the registered listeners."""
+        for callback in list(self._multichannel_group_callbacks):
+            try:
+                callback(group)
+            except Exception:
+                logger.exception("Error in multichannel group callback %s", callback)
+
+    def _notify_source_name_callback(self, name: str | None) -> None:
+        """Dispatch a change of the input name to the registered listeners."""
+        for callback in list(self._source_name_callbacks):
+            try:
+                callback(name)
+            except Exception:
+                logger.exception("Error in source name callback %s", callback)
+
+    def _notify_visualizer_callbacks(self, frames: list[VisualizerFrame]) -> None:
         """Dispatch visualizer frames to the registered listeners."""
         for callback in list(self._visualizer_callbacks):
             try:
@@ -1567,7 +1848,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in visualizer callback %s", callback)
 
-    def notify_audio_chunk(
+    def _notify_audio_chunk(
         self, timestamp_us: int, payload: bytes, audio_format: AudioFormat, send_ahead: int
     ) -> None:
         """Dispatch an audio chunk to the registered listeners."""
@@ -1577,7 +1858,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in audio chunk callback %s", callback)
 
-    def notify_artwork(self, channel: int, payload: bytes) -> None:
+    def _notify_artwork(self, channel: int, payload: bytes) -> None:
         """Dispatch an artwork chunk to the registered listeners."""
         for callback in list(self._artwork_callbacks):
             try:
@@ -1585,7 +1866,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in artwork callback %s", callback)
 
-    def notify_application_binary(self, message_id: int, payload: bytes) -> None:
+    def _notify_application_binary(self, message_id: int, payload: bytes) -> None:
         """Dispatch an application-specific binary message to the registered listeners."""
         for callback in list(self._application_binary_callbacks):
             try:

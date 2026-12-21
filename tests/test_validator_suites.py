@@ -145,13 +145,11 @@ class CodeEntryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload, {"message": " ".join([REDACTED] * 3)})
         self.assertNotIn(body, verbose.getvalue())
 
-
     async def test_text_that_is_no_token_is_returned_for_judging(self) -> None:
         codes, recorder, _ = self.entry(["SP:0NOTAQRCODE"])
         self.assertEqual(await codes.ask_token(), "SP:0NOTAQRCODE")
         payload = self.record(recorder, "SP:0NOTAQRCODE")
         self.assertEqual(payload, {"message": REDACTED})
-
 
 
 def goodbye(recorder: Recorder, reason: str, *, client_id: str = "client") -> None:
@@ -291,7 +289,6 @@ class StepErrorTests(unittest.IsolatedAsyncioTestCase):
             await self.runner()._step("R1", "y", cancelled)  # noqa: SLF001
 
 
-
 class Terminal(io.StringIO):
     """Output that reports itself as a terminal."""
 
@@ -326,9 +323,7 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(screens), 3)
         self.assertNotIn("sentinel handshake", screens[1].split("[U1]")[0])
         self.assertIn("Since the last step:", screens[2])
-        self.assertLess(
-            screens[2].index("sentinel handshake"), screens[2].index("[U2] second")
-        )
+        self.assertLess(screens[2].index("sentinel handshake"), screens[2].index("[U2] second"))
 
     async def test_piped_output_is_never_cleared_or_repeated(self) -> None:
         output = io.StringIO()
@@ -342,7 +337,6 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("\x1b", output.getvalue())
         self.assertEqual(output.getvalue().count("sentinel handshake"), 2)
-
 
 
 class HeldReuseTests(unittest.IsolatedAsyncioTestCase):

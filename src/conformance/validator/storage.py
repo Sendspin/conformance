@@ -11,7 +11,7 @@ from pathlib import Path
 from conformance._vendor.aiosendspin.noise import (
     FileServerPairingStore,
     Identity,
-    TrustedUnpairedClient,
+    UnpairedApproval,
     b64url_decode,
 )
 
@@ -32,12 +32,12 @@ class AdmitUnpairedStore(FileServerPairingStore):
 
     admit_unpaired = True
 
-    async def trusted_unpaired(self, client_id: str) -> TrustedUnpairedClient | None:
+    async def unpaired_approval(self, client_id: str) -> UnpairedApproval | None:
         """Return an approval for `client_id`, unless `admit_unpaired` is False."""
-        stored = await super().trusted_unpaired(client_id)
+        stored = await super().unpaired_approval(client_id)
         if stored is not None or not self.admit_unpaired:
             return stored
-        return TrustedUnpairedClient(client_id)
+        return UnpairedApproval(client_id)
 
 
 def user_data_dir() -> Path:

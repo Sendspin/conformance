@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from PIL import Image
 
@@ -25,6 +27,26 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+type _Waiter = tuple[ArtworkRoleProtocol, int, ArtworkChannel]
+
+# Bounded so many clients can't run more encodes at once, and kept off the loop's default
+# executor that the application uses.
+_ENCODE_WORKERS = 2
+_ENCODE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_ENCODE_WORKERS, thread_name_prefix="aiosendspin-artwork"
+)
+# Shared by every group on a loop, so encodes wait here rather than in the executor queue.
+_ENCODE_SLOTS: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakValueDictionary()
+)
+
+
+def _encode_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    if (slots := _ENCODE_SLOTS.get(loop)) is None:
+        slots = _ENCODE_SLOTS[loop] = asyncio.Semaphore(_ENCODE_WORKERS)
+    return slots
 
 
 class ArtworkGroupRole(GroupRole):
@@ -47,6 +69,7 @@ class ArtworkGroupRole(GroupRole):
             WeakKeyDictionary()
         )
         self._replay_tasks: dict[ArtworkRoleProtocol, dict[int, asyncio.Task[None]]] = {}
+        self._encodes: dict[tuple[object, ...], _SharedEncode] = {}
 
     def on_member_join(self, role: Role) -> None:
         """Send current artwork to newly joined member."""
@@ -90,9 +113,11 @@ class ArtworkGroupRole(GroupRole):
             current = state.current(now_us)
             scheduled = state.pending
             scheduled_us = state.pending_timestamp_us
-            await self._encode_and_send(role, current, channel, channel_config, now_us)
+            await self._encode_and_send(role, current, channel, channel_config, now_us, replay=True)
             if scheduled_us is not None:
-                await self._encode_and_send(role, scheduled, channel, channel_config, scheduled_us)
+                await self._encode_and_send(
+                    role, scheduled, channel, channel_config, scheduled_us, replay=True
+                )
 
     async def _send_artwork_to_role_channel(
         self,
@@ -129,31 +154,80 @@ class ArtworkGroupRole(GroupRole):
         channel: int,
         channel_config: ArtworkChannel,
         timestamp_us: int,
+        *,
+        replay: bool = False,
     ) -> None:
         """Encode `image` for the channel and send it, or clear the channel for None."""
         try:
             if image is None:
-                role.send_artwork_cleared(channel, timestamp_us)
+                if replay or self._is_member(role):
+                    role.send_artwork_cleared(channel, timestamp_us)
                 return
-            # ArtworkChannel requires these for every source but none, which is never sent.
-            assert channel_config.width is not None
-            assert channel_config.height is not None
-            assert channel_config.format is not None
-            img_data = await asyncio.to_thread(
-                self._process_and_encode_image,
-                # Pillow images are not safe to share across concurrent encode tasks.
-                image.copy(),
-                channel_config.width,
-                channel_config.height,
-                channel_config.format,
-            )
-            current = role.get_channel_configs().get(channel)
-            if current is None or _encoding(current) != _encoding(channel_config):
-                # Reconfigured while encoding; the new configuration triggers its own send.
+            waiter = (role, channel, channel_config)
+            encode = self._join_encode(image, waiter)
+            try:
+                img_data = await asyncio.shield(encode.task)
+            finally:
+                encode.waiters.remove(waiter)
+            if img_data is None or not _still_streamed(role, channel, channel_config):
+                # Skipped, failed or reconfigured while encoding. A new configuration triggers its
+                # own send.
                 return
-            role.send_artwork(channel, img_data, timestamp_us)
+            if replay or self._is_member(role):
+                role.send_artwork(channel, img_data, timestamp_us)
         except Exception:
             logger.exception("Failed to send artwork update")
+
+    def _join_encode(self, image: Image.Image, waiter: _Waiter) -> _SharedEncode:
+        """Add `waiter` to the running encode of `image` for its encoding, or start one."""
+        channel_config = waiter[2]
+        key = (id(image), *_encoding(channel_config))
+        encode = self._encodes.get(key)
+        # A finished encode stays listed until its done callback runs. It may have skipped the
+        # image, and the image id may be reused by then.
+        if encode is not None and not encode.task.done():
+            encode.waiters.append(waiter)
+            return encode
+        waiters = [waiter]
+        task = create_task(self._encode(image, channel_config, waiters))
+        encode = self._encodes[key] = _SharedEncode(task, waiters)
+        task.add_done_callback(partial(self._forget_encode, key, encode))
+        return encode
+
+    async def _encode(
+        self,
+        image: Image.Image,
+        channel_config: ArtworkChannel,
+        waiters: list[_Waiter],
+    ) -> bytes | None:
+        """Return `image` encoded for the channel, or None when nobody waits or encoding fails."""
+        # ArtworkChannel requires these for every source but none, which is never sent.
+        assert channel_config.width is not None
+        assert channel_config.height is not None
+        assert channel_config.format is not None
+        try:
+            # Copy only once a worker is free, so cancelled sends leave no copies queued.
+            async with _encode_slots():
+                if not any(_still_streamed(*waiter) for waiter in waiters):
+                    return None
+                return await asyncio.get_running_loop().run_in_executor(
+                    _ENCODE_EXECUTOR,
+                    self._process_and_encode_image,
+                    # Pillow images are not safe to share across concurrent encode tasks.
+                    image.copy(),
+                    channel_config.width,
+                    channel_config.height,
+                    channel_config.format,
+                )
+        except Exception:
+            logger.exception("Failed to encode artwork")
+            return None
+
+    def _forget_encode(
+        self, key: tuple[object, ...], encode: _SharedEncode, _task: asyncio.Task[bytes | None]
+    ) -> None:
+        if self._encodes.get(key) is encode:
+            del self._encodes[key]
 
     def _send_lock(self, role: ArtworkRoleProtocol, channel: int) -> asyncio.Lock:
         return self._send_locks.setdefault(role, {}).setdefault(channel, asyncio.Lock())
@@ -287,12 +361,15 @@ class ArtworkGroupRole(GroupRole):
     ) -> None:
         """Cancel the channel's scheduled image, re-sending the current one where required."""
         async with self._send_lock(role, channel):
-            if not role.cancel_scheduled_artwork(channel):
+            if self._is_member(role) and not role.cancel_scheduled_artwork(channel):
                 await self._encode_and_send(role, current, channel, channel_config, timestamp_us)
 
     def _current_artwork(self, source: ArtworkSource) -> Image.Image | None:
         state = self._artwork.get(source)
         return None if state is None else state.current(self._now_us())
+
+    def _is_member(self, role: object) -> bool:
+        return role in self._members
 
     def _member_channels(
         self, source: ArtworkSource
@@ -315,10 +392,10 @@ class ArtworkGroupRole(GroupRole):
 
         if image_aspect > target_aspect:
             new_width = target_width
-            new_height = int(target_width / image_aspect)
+            new_height = max(1, int(target_width / image_aspect))
         else:
             new_height = target_height
-            new_width = int(target_height * image_aspect)
+            new_width = max(1, int(target_height * image_aspect))
 
         resized = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
         letterboxed = Image.new("RGB", (target_width, target_height), (0, 0, 0))
@@ -361,6 +438,14 @@ class ArtworkGroupRole(GroupRole):
         return pack_binary_header_raw(message_type, timestamp_us)
 
 
+@dataclass(slots=True)
+class _SharedEncode:
+    """An encode shared by every member channel waiting on it."""
+
+    task: asyncio.Task[bytes | None]
+    waiters: list[_Waiter]
+
+
 def _forget_task(
     tasks: dict[int, asyncio.Task[None]], channel: int, task: asyncio.Task[None]
 ) -> None:
@@ -372,3 +457,9 @@ def _forget_task(
 def _encoding(channel: ArtworkChannel) -> tuple[object, ...]:
     """Return the fields an encoded image depends on."""
     return (channel.source, channel.format, channel.width, channel.height)
+
+
+def _still_streamed(role: ArtworkRoleProtocol, channel: int, config: ArtworkChannel) -> bool:
+    """Return whether the role still streams the channel with the encoding of `config`."""
+    current = role.get_channel_configs().get(channel)
+    return current is not None and _encoding(current) == _encoding(config)

@@ -23,15 +23,15 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         mode = (self.directory / "identity.json").stat().st_mode
         self.assertEqual(stat.S_IMODE(mode), 0o600)
 
-    async def test_every_client_is_trusted_unpaired(self) -> None:
+    async def test_every_client_is_approved_unpaired(self) -> None:
         _, store = await load_state(self.directory, fresh=False)
-        self.assertIsNotNone(await store.trusted_unpaired("any-client"))
-        self.assertFalse(await store.list_trusted_unpaired())
+        self.assertIsNotNone(await store.unpaired_approval("any-client"))
+        self.assertFalse(await store.list_unpaired_approvals())
 
     async def test_unpaired_admission_can_be_withheld(self) -> None:
         _, store = await load_state(self.directory, fresh=False)
         store.admit_unpaired = False
-        self.assertIsNone(await store.trusted_unpaired("any-client"))
+        self.assertIsNone(await store.unpaired_approval("any-client"))
 
 
 if __name__ == "__main__":

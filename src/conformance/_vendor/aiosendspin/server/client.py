@@ -10,17 +10,22 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, TypeVar
 
 from conformance._vendor.aiosendspin.models.core import (
     ClientHelloPayload,
+    ClientLevelCommandPayload,
+    ClientLevelStatePayload,
+    ServerCommandMessage,
+    ServerCommandPayload,
     StreamStartMessage,
 )
 from conformance._vendor.aiosendspin.models.types import (
     BinaryMessageType,
+    ClientLevelCommand,
     GoodbyeReason,
     PlaybackStateType,
     Roles,
@@ -28,13 +33,25 @@ from conformance._vendor.aiosendspin.models.types import (
     has_role_family,
 )
 from conformance._vendor.aiosendspin.noise.trust_store import PskCategory
-from conformance._vendor.aiosendspin.util import create_task
+from conformance._vendor.aiosendspin.util import (
+    FRIENDLY_NAME_MAX_BYTES,
+    PrefixLoggerAdapter,
+    create_task,
+    truncate_utf8,
+)
 
 from .compliance import ClientComplianceError, describe_client, noncompliance_subject
-from .events import ClientEvent, ClientGroupChangedEvent
+from .events import (
+    ClientAvailabilityChangedEvent,
+    ClientEvent,
+    ClientGroupChangedEvent,
+    ClientLeftGroupEvent,
+    ClientNameChangedEvent,
+)
 from .roles import Role
 from .roles.base import BinaryHandling
 from .roles.negotiation import negotiate_roles, sort_role_ids
+from .roles.player.v1 import PlayerPersistentState
 from .roles.registry import create_role
 
 if TYPE_CHECKING:
@@ -53,11 +70,22 @@ _T = TypeVar("_T")
 CLIENT_CLEANUP_DELAY = 180.0
 
 # Reasons that trigger immediate client cleanup from the registry.
-# Note: ANOTHER_SERVER is intentionally excluded and never auto-cleaned up.
+# Note: _RETAINED_GOODBYE_REASONS are intentionally excluded and never auto-cleaned up.
 IMMEDIATE_CLEANUP_REASONS: frozenset[GoodbyeReason] = frozenset(
     {
         GoodbyeReason.SHUTDOWN,
         GoodbyeReason.USER_REQUEST,
+    }
+)
+
+# Reasons that keep a disconnected client until its mDNS record disappears.
+_RETAINED_GOODBYE_REASONS: frozenset[GoodbyeReason] = frozenset(
+    {
+        GoodbyeReason.ANOTHER_SERVER,
+        GoodbyeReason.CONCURRENT_ATTEMPT,
+        GoodbyeReason.UNPAIRED,
+        GoodbyeReason.PAIRING_REQUIRED,
+        GoodbyeReason.UNAUTHORIZED,
     }
 )
 
@@ -115,12 +143,20 @@ class SendspinClient:
         self._roles_awaiting_state: set[str] = set()
 
         self.disconnect_behaviour = DisconnectBehaviour.UNGROUP
+        self.assigned_multichannel_group_id: str | None = None
+        """Multichannel group the application assigns this client to, used only by switch.
+
+        A switch on any client moves every available client with the same group along with it.
+        Overrides the group the player reports. Set it on the clients that can't report the
+        group, and again on a client re-created after cleanup.
+        """
 
         self._event_cbs: list[Callable[[SendspinClient, ClientEvent], None]] = []
-        self._logger = logger.getChild(client_id)
+        self._logger = PrefixLoggerAdapter(logger, client_id)
 
         # Client-level availability (reported by client/state). Persists across reconnects.
         self._available: bool = True
+        self._supported_commands: list[ClientLevelCommand] = []
 
         # Previous-group recovery state (persists across reconnects).
         self._previous_group_id: str | None = None
@@ -141,7 +177,7 @@ class SendspinClient:
 
         # Pending cleanup handle (scheduled via loop.call_soon/call_later on disconnect)
         self._cleanup_handle: asyncio.Handle | None = None
-        # True when we intentionally retain a disconnected client after ANOTHER_SERVER goodbye.
+        # True when we intentionally retain a disconnected client after a retained goodbye reason.
         self._cleanup_on_mdns_removal: bool = False
         self._last_goodbye_reason: GoodbyeReason | None = None
 
@@ -172,8 +208,13 @@ class SendspinClient:
 
     @property
     def name(self) -> str:
-        """Return the human-readable device name."""
+        """Return the human-readable device name, as the client last reported it."""
         return self._name
+
+    @property
+    def supported_commands(self) -> list[ClientLevelCommand]:
+        """Client-level commands the server may send on the current connection."""
+        return self._supported_commands
 
     @property
     def info(self) -> ClientHelloPayload:
@@ -295,6 +336,44 @@ class SendspinClient:
         """Return whether the client is available to participate, per `client/state`."""
         return self._available
 
+    @property
+    def previous_group_id(self) -> str | None:
+        """ID of the shared group the client left, while alone in the solo group it moved to."""
+        if self._leave_solo_group_id != self.group.group_id or len(self.group.clients) != 1:
+            return None
+        return self._previous_group_id
+
+    def set_name(self, name: str) -> None:
+        """Rename the client; does nothing unless it lists `set_name` on its current connection.
+
+        The client gets at most 64 bytes of the name in UTF-8.
+        """
+        if ClientLevelCommand.SET_NAME not in self._supported_commands:
+            return
+        if len(name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+            self._logger.debug(
+                "Name is over %d bytes in UTF-8, the client gets it truncated: %s",
+                FRIENDLY_NAME_MAX_BYTES,
+                name,
+            )
+        self.send_message(
+            ServerCommandMessage(
+                payload=ServerCommandPayload(
+                    client=ClientLevelCommandPayload(
+                        command=ClientLevelCommand.SET_NAME,
+                        name=truncate_utf8(name, FRIENDLY_NAME_MAX_BYTES),
+                    )
+                )
+            )
+        )
+
+    def handle_client_level_state(self, state: ClientLevelStatePayload) -> None:
+        """Record the client object a `client/state` reports; absent fields stay unchanged."""
+        if state.supported_commands is not None:
+            self._supported_commands = list(state.supported_commands)
+        if state.name is not None:
+            self._apply_name(truncate_utf8(state.name, FRIENDLY_NAME_MAX_BYTES))
+
     async def set_availability(self, available: bool) -> None:  # noqa: FBT001
         """Record the availability a `client/state` reports and notify all roles.
 
@@ -308,6 +387,8 @@ class SendspinClient:
             coro = role.on_availability_changed(old_available, available)
             if coro is not None:
                 await coro
+        if available != old_available:
+            self._signal_event(ClientAvailabilityChangedEvent(available))
 
     async def handle_availability_change(self, available: bool) -> None:  # noqa: FBT001
         """Handle a client availability change; becoming unavailable leaves any shared group."""
@@ -332,29 +413,33 @@ class SendspinClient:
         self._previous_group_id = previous_group_id
         self._leave_solo_group_id = self.group.group_id
         self._logger.debug("Stored previous group %s", previous_group_id)
+        self._signal_event(ClientLeftGroupEvent(previous_group_id))
 
     async def handle_switch_command(self) -> None:
-        """Cycle this client through available groups."""
-        if self._switch_lock.locked():
+        """Cycle this client and the available members of its multichannel group through groups."""
+        unit = self._switch_unit()
+        if any(member._switch_lock.locked() for member in unit):  # noqa: SLF001
             self._logger.debug("Ignoring switch command; switch already in progress")
             return
-        async with self._switch_lock:
-            await self._handle_switch_command_locked()
+        async with AsyncExitStack() as stack:
+            for member in unit:
+                await stack.enter_async_context(member._switch_lock)  # noqa: SLF001
+            await self._handle_switch_command_locked(unit)
 
-    async def _handle_switch_command_locked(self) -> None:
+    async def _handle_switch_command_locked(self, unit: list[SendspinClient]) -> None:
         # Clients in external_source can't participate in playback.
         if not self._available:
             self._logger.debug("Ignoring switch command while client is in external_source state")
             return
 
         # Previous-group recovery takes priority over the normal cycle.
-        if await self._try_rejoin_previous_group():
+        if await self._try_rejoin_previous_group(unit):
             return
 
         current_group = self.group
         all_groups = self._get_all_groups()
         has_player_role = has_role_family("player", self._negotiated_role_ids)
-        cycle_groups = self._build_group_cycle(all_groups, current_group, has_player_role)
+        cycle_groups = self._build_group_cycle(all_groups, current_group, has_player_role, unit)
 
         if not cycle_groups:
             self._logger.debug("No groups available to switch to")
@@ -369,20 +454,60 @@ class SendspinClient:
         next_group = cycle_groups[next_index]
 
         if next_group is None:
-            self._logger.info("Switching client %s to solo group", self._client_id)
-            await current_group.remove_client(self)
-        elif next_group != current_group:
+            self._logger.info("Switching %s to a new group", [m.client_id for m in unit])
+            await self._move_unit(unit, None)
+        elif any(member.group != next_group for member in unit):
             self._logger.info(
-                "Switching client %s to group %s", self._client_id, next_group.group_id
+                "Switching %s to group %s", [m.client_id for m in unit], next_group.group_id
             )
-            await current_group.remove_client(self)
-            await next_group.add_client(self)
+            await self._move_unit(unit, next_group)
+
+    async def _move_unit(self, unit: list[SendspinClient], target: SendspinGroup | None) -> None:
+        """Move every member of `unit` into `target`, or into a new group this client founds."""
+        if target is None:
+            await self.group.remove_client(self)
+            target = self.group
+        for member in unit:
+            if member.group != target:
+                await member.group.remove_client(member)
+                await target.add_client(member)
+
+    def _multichannel_group_id(self) -> str | None:
+        if self.assigned_multichannel_group_id is not None:
+            return self.assigned_multichannel_group_id
+        if not has_role_family("player", self._negotiated_role_ids):
+            return None
+        state = self.get_role_state("player", PlayerPersistentState)
+        if state is None or state.multichannel_group is None:
+            return None
+        return state.multichannel_group.id
+
+    def _shares_multichannel_group(self, client: SendspinClient) -> bool:
+        if client is self:
+            return True
+        multichannel_group_id = self._multichannel_group_id()
+        return (
+            multichannel_group_id is not None
+            and client._multichannel_group_id() == multichannel_group_id
+        )
+
+    def _switch_unit(self) -> list[SendspinClient]:
+        """Return this client and the available clients in its multichannel group."""
+        return [self] + [
+            client
+            for client in self._server.clients
+            if client is not self
+            and client.available
+            # Skip clients that left for another server or lost their pairing.
+            and client._last_goodbye_reason not in _RETAINED_GOODBYE_REASONS  # noqa: SLF001
+            and self._shares_multichannel_group(client)
+        ]
 
     def _get_all_groups(self) -> list[SendspinGroup]:
-        """Return all unique groups across currently connected clients."""
+        """Return all unique groups of connected clients and external players."""
         groups_seen: set[str] = set()
         unique_groups: list[SendspinGroup] = []
-        for client in self._server.connected_clients:
+        for client in self._switch_reachable_clients():
             group = client.group
             if group.group_id not in groups_seen:
                 groups_seen.add(group.group_id)
@@ -394,80 +519,99 @@ class SendspinClient:
         all_groups: list[SendspinGroup],
         current_group: SendspinGroup,
         has_player_role: bool,  # noqa: FBT001
+        unit: list[SendspinClient],
     ) -> list[SendspinGroup | None]:
-        """Build the switch cycle list.
+        """Build the switch cycle list for the clients in `unit`.
 
-        ``None`` in the list represents "switch to a new solo group" for clients
-        that hold the player role.
+        Groups of only this client's multichannel group are left out, except one holding a member
+        of `unit` as the last step for clients that hold the player role. That step prefers the
+        playing one, then the current one, and ``None`` there represents "switch to a new group
+        of just `unit`".
         """
         multi_client_playing: list[SendspinGroup] = []
         single_client: list[SendspinGroup] = []
 
         for group in all_groups:
+            if all(self._shares_multichannel_group(client) for client in group.clients):
+                continue
             client_count = len(group.clients)
-            is_playing = group.state == PlaybackStateType.PLAYING
+            is_playing = group.playback_state == PlaybackStateType.PLAYING
             if client_count > 1 and is_playing:
                 if any(has_role_family("player", c.negotiated_role_ids) for c in group.clients):
                     multi_client_playing.append(group)
             elif client_count == 1 and is_playing:
                 single_client_obj = group.clients[0]
-                if group != current_group and has_role_family(
-                    "player", single_client_obj.negotiated_role_ids
-                ):
+                if has_role_family("player", single_client_obj.negotiated_role_ids):
                     single_client.append(group)
 
         multi_client_playing.sort(key=lambda g: g.group_id)
         single_client.sort(key=lambda g: g.group_id)
 
         if has_player_role:
-            current_is_solo = len(current_group.clients) == 1
-            solo_option: list[SendspinGroup | None] = [current_group] if current_is_solo else [None]
-            return multi_client_playing + single_client + solo_option
+            unit_groups = [
+                group
+                for group in all_groups
+                if any(member in group.clients for member in unit)
+                and all(self._shares_multichannel_group(client) for client in group.clients)
+            ]
+            solo_option = next(
+                (g for g in unit_groups if g.playback_state == PlaybackStateType.PLAYING),
+                current_group if current_group in unit_groups else None,
+            )
+            return [*multi_client_playing, *single_client, solo_option]
         return [*multi_client_playing, *single_client]
 
-    def _should_rejoin_previous_group(self) -> bool:
-        """Return True when switch should rejoin the group the client was moved out of.
+    async def _try_rejoin_previous_group(self, unit: list[SendspinClient]) -> bool:
+        """Move `unit` back into the group a member left, when one is recorded.
 
         Per spec: if the client is still in the solo group it was moved to on becoming
         unavailable or on ``client/leave``, switch prioritizes rejoining that group.
         """
-        return (
-            self._previous_group_id is not None
-            and self._available
-            and self._leave_solo_group_id == self.group.group_id
-            and len(self.group.clients) == 1
-        )
-
-    async def _try_rejoin_previous_group(self) -> bool:
-        if not self._should_rejoin_previous_group():
+        previous_group_ids = [m.previous_group_id for m in unit if m.previous_group_id]
+        if not previous_group_ids:
             return False
 
-        previous_group_id = self._previous_group_id
         # Clear previous-group tracking after attempt, regardless of outcome.
-        self._previous_group_id = None
-        self._leave_solo_group_id = None
+        for member in unit:
+            member._previous_group_id = None  # noqa: SLF001
+            member._leave_solo_group_id = None  # noqa: SLF001
 
-        previous_group = self._find_group_by_id(previous_group_id)
-        if previous_group is not None and previous_group != self.group:
-            self._logger.info("Rejoining previous group %s", previous_group_id)
-            await self.group.remove_client(self)
-            await previous_group.add_client(self)
+        previous_group = next(
+            (
+                group
+                for group_id in previous_group_ids
+                if (group := self._find_group_by_id(group_id)) is not None
+            ),
+            None,
+        )
+        if previous_group is not None and any(member.group != previous_group for member in unit):
+            self._logger.info("Rejoining previous group %s", previous_group.group_id)
+            await self._move_unit(unit, previous_group)
             return True
 
         self._logger.debug(
-            "Previous group %s no longer exists or is current group, "
+            "Previous groups %s no longer exist or are the current group, "
             "falling back to normal switch cycle",
-            previous_group_id,
+            previous_group_ids,
         )
         return False
 
     def _find_group_by_id(self, group_id: str | None) -> SendspinGroup | None:
         if group_id is None:
             return None
-        for client in self._server.connected_clients:
+        for client in self._switch_reachable_clients():
             if client.group.group_id == group_id:
                 return client.group
         return None
+
+    def _switch_reachable_clients(self) -> list[SendspinClient]:
+        """Return the connected clients and the external players, which connect on demand."""
+        server = self._server
+        return [
+            client
+            for client in server.clients
+            if client.is_connected or server.is_external_player(client.client_id)
+        ]
 
     def check_role(self, role: Roles) -> bool:
         """Check if the client has a role active (by role family)."""
@@ -500,6 +644,8 @@ class SendspinClient:
 
         self._connection = connection
         self._connected = False  # set True once initial state is received (spec)
+        # No client-level command may be sent until this connection's client/state lists it.
+        self._supported_commands = []
         self._roles_awaiting_state.clear()
         self._cleanup_on_mdns_removal = False
         self._last_goodbye_reason = None
@@ -512,7 +658,7 @@ class SendspinClient:
         self._server._signal_client_connected(self._client_id)  # noqa: SLF001
         if previous_info is not None and previous_info != client_info:
             self._server._signal_client_updated(self._client_id)  # noqa: SLF001
-        self._logger = logger.getChild(self._client_id)
+        self._logger = PrefixLoggerAdapter(logger, self._client_id)
         if not self._roles_warm_disconnected and not self._roles_cold_preinitialized:
             # First attach for this device: clear stale state, then reconcile from empty.
             self._hard_detach_roles()
@@ -619,6 +765,15 @@ class SendspinClient:
         """Stop holding every role."""
         self._roles_awaiting_state.clear()
 
+    def awaits_playback(self, role: Role) -> bool:
+        """Whether a role's stream waits for the connection to declare 'playback'."""
+        return (
+            role.requires_playback
+            and self._connection is not None
+            and not self._connection._declares_playback  # noqa: SLF001
+            and self._connection.is_encrypted
+        )
+
     def join_active_stream(self, role: Role) -> None:
         """Join an active, released role to its group's running stream.
 
@@ -710,12 +865,16 @@ class SendspinClient:
             self._roles_warm_disconnected = False
 
         self._connection = None
+        self.group.on_client_disconnected(self)
 
         self._server._signal_client_disconnected(  # noqa: SLF001
             self._client_id, goodbye_reason
         )
 
-        if goodbye_reason == GoodbyeReason.ANOTHER_SERVER:
+        if goodbye_reason == GoodbyeReason.CONCURRENT_ATTEMPT:
+            # Another server holds the device, so a group start here must not dial it back.
+            create_task(self.quiesce_to_solo_stopped())
+        elif goodbye_reason in _RETAINED_GOODBYE_REASONS:
             create_task(self._handle_takeover_disconnect())
 
         # Schedule client cleanup from registry
@@ -731,7 +890,7 @@ class SendspinClient:
         self._roles_attached = False
 
     async def _handle_takeover_disconnect(self) -> None:
-        """Handle ANOTHER_SERVER disconnect by ungrouping the client from its group."""
+        """Handle a retained goodbye by ungrouping the client from its group."""
         old_group_id = self.group.group_id
         try:
             # ungroup() already leaves the client in a fresh stopped solo group.
@@ -757,7 +916,7 @@ class SendspinClient:
             self._cleanup_on_mdns_removal = False
             return
 
-        if goodbye_reason == GoodbyeReason.ANOTHER_SERVER:
+        if goodbye_reason in _RETAINED_GOODBYE_REASONS:
             self._logger.debug("Skipping cleanup scheduling (reason: %s)", goodbye_reason)
             self._cleanup_on_mdns_removal = True
             return
@@ -808,21 +967,28 @@ class SendspinClient:
         negotiated_roles: list[str] | None = None,
     ) -> None:
         """Store hello identity/capabilities with optional explicit negotiated roles."""
+        identified = self._info is not None
         self._info = client_info
         self._description = describe_client(client_info, self._client_id)
+        self._apply_name(client_info.name, notify=identified)
+        if negotiated_roles is None:
+            self._negotiated_role_ids = negotiate_roles(client_info.activatable_roles)
+        else:
+            self._negotiated_role_ids = negotiated_roles
+
+    def _apply_name(self, name: str, *, notify: bool = True) -> None:
+        """Store the client's name, republishing its group's name and signalling a change."""
+        if name == self._name:
+            return
         # A group with no name of its own reports its founding member's, so this device
         # learning its own name can change what its whole group is called.
         group = self._group
         previous_group_name = group.group_name if group is not None else None
-        self._name = client_info.name
+        self._name = name
         if group is not None and previous_group_name is not None:
             group._publish_if_name_changed(previous_group_name)  # noqa: SLF001
-        if negotiated_roles is None:
-            self._negotiated_role_ids = negotiate_roles(
-                client_info.activatable_roles, strict=not self._server.allow_noncompliant_clients
-            )
-        else:
-            self._negotiated_role_ids = negotiated_roles
+        if notify:
+            self._signal_event(ClientNameChangedEvent(name))
 
     def _rebuild_binary_handling_cache(self) -> None:
         """Build binary handling cache for fast lookup."""

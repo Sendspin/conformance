@@ -18,10 +18,10 @@ from conformance.validator.report import (
 )
 
 FINDINGS = [
-    Finding("CORE-TIME-001", Verdict.PASS, "messaging.md:281", "ok", frames=(9,)),
-    Finding("CORE-HELLO-007", Verdict.WARN, "connection.md:19", "<b>names</b> differ"),
-    Finding("CORE-HELLO-001", Verdict.FAIL, "messaging.md:198", "no hello", frames=(5,)),
-    Finding("CORE-HELLO-001", Verdict.FAIL, "messaging.md:198", "no hello", frames=(2,)),
+    Finding("CORE-TIME-001", Verdict.PASS, "messaging.md:361", "ok", frames=(9,)),
+    Finding("CORE-HELLO-007", Verdict.WARN, "connection.md:21", "<b>names</b> differ"),
+    Finding("CORE-HELLO-001", Verdict.FAIL, "messaging.md:274", "no hello", frames=(5,)),
+    Finding("CORE-HELLO-001", Verdict.FAIL, "messaging.md:274", "no hello", frames=(2,)),
 ]
 
 
@@ -58,7 +58,7 @@ class ReportTests(unittest.TestCase):
         )
 
     def test_records_provenance_and_identity(self) -> None:
-        self.assertEqual(self.report["spec"], "1.0.0-rc1")
+        self.assertEqual(self.report["spec"], "1.0.0-rc2")
         self.assertRegex(self.report["tool"], r"^sendspin-validate \d")
         self.assertTrue(self.report["aiosendspin"]["ref"])
         self.assertRegex(self.report["aiosendspin"]["commit"], r"^[0-9a-f]{40}$")
