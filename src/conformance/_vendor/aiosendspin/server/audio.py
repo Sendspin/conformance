@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import zlib
 from collections import deque
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -20,6 +21,12 @@ if TYPE_CHECKING:
 
 # Wait before rechecking capacity held by a chunk whose transmission has not finished.
 TRANSMISSION_RECHECK_US = 1_000
+# Longest extra wait for capacity that lets one wakeup send several chunks.
+_MAX_PACING_SLACK_US = 100_000
+# The extra wait takes at most one eighth of the audio a client has buffered.
+_PACING_SLACK_BUFFER_DIVISOR = 8
+# Number of offsets within one chunk that clients spread their extra wait over.
+_PACING_OFFSET_STEPS = 8
 
 
 class BufferedChunk(NamedTuple):
@@ -51,7 +58,6 @@ class BufferTracker:
         client_id: str,
         capacity_bytes: int,
         max_duration_us: int = 0,
-        max_fill_rate: int = 0,
     ) -> None:
         """
         Initialize the buffer tracker for a client.
@@ -62,15 +68,11 @@ class BufferTracker:
             capacity_bytes: Maximum buffer capacity in bytes reported by the client.
             max_duration_us: Maximum buffer duration in microseconds. If 0, duration
                 is not tracked and has_duration_capacity() always returns True.
-            max_fill_rate: Largest multiple of real time at which audio is sent. If 0,
-                sends are not paced.
         """
         self._clock = clock
         self.client_id = client_id
         self.capacity_bytes = capacity_bytes
         self.max_duration_us = max_duration_us
-        self.max_fill_rate = max_fill_rate
-        self._next_send_us = 0
         self.buffered_chunks: deque[BufferedChunk] = deque()
         """Chunks that currently count, in registration order."""
         self.buffered_bytes = 0
@@ -250,8 +252,8 @@ class BufferTracker:
         """
         Calculate time until buffer can accept both bytes and duration.
 
-        Combines byte-based and duration-based backpressure and fill pacing into a
-        single wait time. Returns the maximum of these wait times.
+        Combines byte-based and duration-based backpressure into a single wait time.
+        Returns the maximum of both wait times.
 
         Args:
             bytes_needed: Number of bytes to check capacity for.
@@ -267,8 +269,21 @@ class BufferTracker:
             duration_wait = self.time_until_end_time_capacity(end_time_us)
         else:
             duration_wait = self.time_until_duration_capacity(duration_needed_us)
-        pace_wait = max(self._next_send_us - self._clock.now_us(), 0)
-        return max(byte_wait, duration_wait, pace_wait)
+        return max(byte_wait, duration_wait)
+
+    def pacing_slack_us(self, wait_us: int, chunk_duration_us: int, min_buffer_us: int) -> int:
+        """Return how long to wait past wait_us so that one wakeup can send several chunks."""
+        horizon_us = self.buffered_horizon_us() - wait_us
+        slack_us = min(
+            _MAX_PACING_SLACK_US,
+            horizon_us // _PACING_SLACK_BUFFER_DIVISOR,
+            horizon_us - min_buffer_us,
+        )
+        if chunk_duration_us <= 0 or slack_us < 2 * chunk_duration_us:
+            return 0
+        # Clients that share a timeline wake apart, each by a fixed fraction of a chunk.
+        offset_step = zlib.crc32(self.client_id.encode()) % _PACING_OFFSET_STEPS
+        return slack_us - chunk_duration_us * offset_step // _PACING_OFFSET_STEPS
 
     # TODO: if unused delete
     async def wait_for_capacity(self, bytes_needed: int) -> None:
@@ -296,16 +311,22 @@ class BufferTracker:
         self.buffered_bytes += byte_count
         self.buffered_duration_us += duration_us
         self._transmitting = chunk
-        if self.max_fill_rate > 0:
-            self._next_send_us = max(
-                self._next_send_us + duration_us // self.max_fill_rate, self._clock.now_us()
-            )
         return chunk
 
     def finish_transmission(self, chunk: BufferedChunk) -> None:
         """Mark the transmission of a chunk returned by register() as finished."""
         if chunk is self._transmitting:
             self._transmitting = None
+
+    def discard_from(self, timestamp_us: int) -> None:
+        """Stop counting the chunks that start at or after `timestamp_us`."""
+        self.buffered_chunks = deque(
+            chunk
+            for chunk in self.buffered_chunks
+            if chunk.end_time_us - chunk.duration_us < timestamp_us
+        )
+        self.buffered_bytes = sum(chunk.byte_count for chunk in self.buffered_chunks)
+        self.buffered_duration_us = sum(chunk.duration_us for chunk in self.buffered_chunks)
 
     def reset(self) -> None:
         """Clear all tracked chunks and reset counters to zero."""
@@ -314,7 +335,6 @@ class BufferTracker:
         self.buffered_bytes = 0
         self.buffered_duration_us = 0
         self._transmitting = None
-        self._next_send_us = 0
         self.oversize_logged = False
 
     def _completion_us(self, chunk: BufferedChunk) -> int:

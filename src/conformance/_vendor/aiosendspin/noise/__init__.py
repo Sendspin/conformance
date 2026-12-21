@@ -53,6 +53,7 @@ from .models import (
 )
 from .pairing import (
     InvalidPairingCodeError,
+    PairingDialError,
     PairingError,
     run_dynamic_pairing_code_client,
     run_dynamic_pairing_code_server,
@@ -83,7 +84,7 @@ from .trust_store import (
     ServerPairingRecord,
     ServerPairingStore,
     StagedPairingPsk,
-    TrustedUnpairedClient,
+    UnpairedApproval,
 )
 from .wire import EncryptedWebSocket, FrameDirection, FramePhase, FrameTap, RawWebSocket
 
@@ -127,6 +128,7 @@ __all__ = [
     "NoiseMsg2Payload",
     "NoiseSession",
     "PSKPairingToken",
+    "PairingDialError",
     "PairingError",
     "PairingPsk",
     "PskCategory",
@@ -144,7 +146,7 @@ __all__ = [
     "ServerPairingRecord",
     "ServerPairingStore",
     "StagedPairingPsk",
-    "TrustedUnpairedClient",
+    "UnpairedApproval",
     "b64url_decode",
     "b64url_encode",
     "decode_pairing_code_token",
