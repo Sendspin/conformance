@@ -34,9 +34,11 @@ SPEC_REFS = {
     "CORE-HELLO-005": "messaging.md:295-296",
     "CORE-HELLO-006": "messaging.md:28, messaging.md:278-298",
     "CORE-HELLO-007": "connection.md:21",
+    "CORE-HELLO-008": "messaging.md:278-279, messaging.md:302",
     "CORE-STATE-001": "messaging.md:377-379",
     "CORE-STATE-002": "messaging.md:381-383",
     "CORE-STATE-003": "messaging.md:389-392, template.md:139",
+    "CORE-STATE-004": "messaging.md:118, messaging.md:124, messaging.md:377",
     "CORE-TIME-001": "messaging.md:361",
 }
 STRICT_CHECK_ID = "CORE-STRICT-001"
@@ -49,21 +51,31 @@ logger = logging.getLogger(__name__)
 
 SUITES = frozenset({"25519_ChaChaPoly_SHA256", "25519_AESGCM_SHA256"})
 # Role versions whose support object client/hello must carry when they are listed.
-SUPPORT_OBJECT_ROLES = frozenset({"player@v1", "source@v1", "visualizer@v1"})
+SUPPORT_OBJECT_ROLES = frozenset({"player@v1", "visualizer@v1"})
 # client/state objects, keyed by role family.
 STATE_OBJECT_ROLES = frozenset({"player", "source", "artwork", "visualizer"})
+# Role families whose initial client/state must wait for clock synchronization.
+CLOCK_SYNCED_ROLES = frozenset({"player", "source"})
+# The fewest client/time messages a burst needs before it may feed the time filter.
+VALID_BURST_MESSAGES = 8
 HELLO_FIELDS = frozenset(
     {"name", "device_info", "supported_roles", "supported_pair_methods", "unpaired_access"}
 )
 DEVICE_INFO_FIELDS = frozenset({"product_name", "manufacturer", "software_version", "mac_address"})
-CODE_PAIR_METHODS = frozenset({"static_pairing_code", "dynamic_pairing_code"})
 PAIR_METHOD_FIELDS = {
     "pairing_psk": frozenset({"locations"}),
     "static_pairing_code": frozenset({"locations"}),
     "dynamic_pairing_code": frozenset({"out_channels", "formats"}),
 }
 _CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{43}")
-_ROLE = re.compile(r"[^@\s]+@[^@\s]+")
+# At most 64 bytes of ASCII in 0x21-0x7e, other than `"` and `\`, around one `@`.
+_ROLE = re.compile(r"(?=.{3,64}\Z)[!#-?A-\[\]-~]+@[!#-?A-\[\]-~]+")
+# The longest client/hello friendly name or device_info string, in UTF-8 bytes.
+NAME_MAX_BYTES = 64
+# The deepest a client/hello may nest, counting its root object as level 1.
+HELLO_MAX_DEPTH = 10
+# The largest client/hello, in bytes of UTF-8 JSON.
+HELLO_MAX_BYTES = 16384
 _SUPPORT_SUFFIX = "_support"
 
 
@@ -419,7 +431,7 @@ def check_hello_support_objects(connection: ConnectionRecord) -> list[Finding]:
 
 
 def check_hello_roles(connection: ConnectionRecord) -> list[Finding]:
-    """CORE-HELLO-003: supported_roles is a list of `<role>@<version>` strings."""
+    """CORE-HELLO-003: supported_roles is a list of `<role>@<version>` identifiers."""
     hello = _client_hello(connection)
     if hello is None:
         return [_no_client_hello("CORE-HELLO-003")]
@@ -439,7 +451,8 @@ def check_hello_roles(connection: ConnectionRecord) -> list[Finding]:
             _finding(
                 "CORE-HELLO-003",
                 Verdict.FAIL,
-                f"roles not of the form <role>@<version>: {', '.join(map(repr, malformed))}",
+                "roles not of the form <role>@<version>, in at most 64 bytes of printable "
+                f"ASCII: {', '.join(map(repr, malformed))}",
                 hello,
             )
         ]
@@ -448,9 +461,9 @@ def check_hello_roles(connection: ConnectionRecord) -> list[Finding]:
 
 def check_hello_pair_methods(connection: ConnectionRecord) -> list[Finding]:
     """
-    CORE-HELLO-004: supported_pair_methods offers pairing_psk and at most one code method.
+    CORE-HELLO-004: supported_pair_methods offers pairing_psk, with well-formed descriptors.
 
-    Each recognized method's descriptor must be well formed. Method keys the spec does
+    A client may offer either code method, both or neither. Method keys the spec does
     not define are reserved, and the server ignores them, so they are not judged.
     """
     hello = _client_hello(connection)
@@ -469,8 +482,6 @@ def check_hello_pair_methods(connection: ConnectionRecord) -> list[Finding]:
     problems = []
     if "pairing_psk" not in methods:
         problems.append("pairing_psk is not offered")
-    if len(CODE_PAIR_METHODS & methods.keys()) > 1:
-        problems.append("both static_pairing_code and dynamic_pairing_code are offered")
     for method in sorted(PAIR_METHOD_FIELDS.keys() & methods.keys()):
         problems += _descriptor_problems(method, methods[method])
     if problems:
@@ -579,6 +590,41 @@ def check_hello_name_matches_txt(
     ]
 
 
+def check_hello_limits(connection: ConnectionRecord) -> list[Finding]:
+    """CORE-HELLO-008: client/hello keeps to the limits on its names, nesting and size."""
+    hello = _client_hello(connection)
+    if hello is None:
+        return [_no_client_hello("CORE-HELLO-008")]
+    assert hello.message is not None
+    payload = hello.payload or {}
+    device_info = payload.get("device_info")
+    names = {"name": payload.get("name")}
+    if isinstance(device_info, dict):
+        names |= {f"device_info.{key}": value for key, value in device_info.items()}
+    problems = [
+        f"{field} is over {NAME_MAX_BYTES} bytes in UTF-8"
+        for field, value in sorted(names.items())
+        if isinstance(value, str) and len(value.encode()) > NAME_MAX_BYTES
+    ]
+    depth = _depth(hello.message)
+    if depth > HELLO_MAX_DEPTH:
+        problems.append(f"it nests {depth} levels deep, over {HELLO_MAX_DEPTH}")
+    # A transport frame's size counts the type byte ahead of the JSON.
+    size = hello.size - 1
+    if size > HELLO_MAX_BYTES:
+        problems.append(f"it is {size} bytes of JSON, over {HELLO_MAX_BYTES}")
+    if problems:
+        return [_finding("CORE-HELLO-008", Verdict.FAIL, "; ".join(problems), hello)]
+    return [
+        _finding(
+            "CORE-HELLO-008",
+            Verdict.PASS,
+            "client/hello keeps to the name, nesting and size limits",
+            hello,
+        )
+    ]
+
+
 def check_initial_state_sent(connection: ConnectionRecord) -> list[Finding]:
     """CORE-STATE-001: a client with active roles sends client/state after activation."""
     activation = next(iter(connection.outbound("server/activate")), None)
@@ -684,6 +730,51 @@ def check_state_role_objects(connection: ConnectionRecord) -> list[Finding]:
     ]
 
 
+def check_initial_state_after_clock_sync(connection: ConnectionRecord) -> list[Finding]:
+    """
+    CORE-STATE-004: a player or source sends its initial client/state once its clock is synced.
+
+    The time filter takes its first measurement from a valid burst, which needs a reply
+    to each of at least 8 client/time messages. A state that arrives after fewer replies
+    was sent too early. Whether the burst was valid in every other respect is the
+    client's to know, so enough replies pass.
+    """
+    state = _initial_state(connection)
+    if state is None:
+        return [_finding("CORE-STATE-004", Verdict.NOT_APPLICABLE, "no client/state was sent")]
+    families = {role.partition("@")[0] for role in _active_roles(connection, before=state)}
+    synced = sorted(CLOCK_SYNCED_ROLES & families)
+    if not synced:
+        return [
+            _finding(
+                "CORE-STATE-004",
+                Verdict.NOT_APPLICABLE,
+                "neither the player nor the source role was active",
+                state,
+            )
+        ]
+    replies = [f for f in connection.outbound("server/time") if f.id < state.id]
+    if len(replies) < VALID_BURST_MESSAGES:
+        return [
+            _finding(
+                "CORE-STATE-004",
+                Verdict.FAIL,
+                f"the initial client/state for the {' and '.join(synced)} role arrived after "
+                f"{len(replies)} server/time replies, before a valid burst of "
+                f"{VALID_BURST_MESSAGES} could sync the clock",
+                state,
+            )
+        ]
+    return [
+        _finding(
+            "CORE-STATE-004",
+            Verdict.PASS,
+            f"the initial client/state followed {len(replies)} server/time replies",
+            state,
+        )
+    ]
+
+
 def check_time_integer(connection: ConnectionRecord) -> list[Finding]:
     """CORE-TIME-001: every client/time carries an integer `client_transmitted`."""
     times = connection.inbound("client/time")
@@ -725,9 +816,11 @@ CHECKS: dict[str, Check] = {
     "CORE-HELLO-006": check_hello_fields,
     # run_checks replaces this with the TXT name bound, keeping its place in the order.
     "CORE-HELLO-007": lambda connection: check_hello_name_matches_txt(connection, None),
+    "CORE-HELLO-008": check_hello_limits,
     "CORE-STATE-001": check_initial_state_sent,
     "CORE-STATE-002": check_state_available,
     "CORE-STATE-003": check_state_role_objects,
+    "CORE-STATE-004": check_initial_state_after_clock_sync,
     "CORE-TIME-001": check_time_integer,
 }
 
@@ -823,6 +916,15 @@ def _active_roles(connection: ConnectionRecord, *, before: RecordedFrame | None)
         active = (activation.payload or {}).get("active_roles") or []
         roles.update(role for role in active if isinstance(role, str))
     return roles
+
+
+def _depth(value: object) -> int:
+    """Return how deep `value` nests, counting an object or array as one level."""
+    if isinstance(value, dict):
+        return 1 + max(map(_depth, value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max(map(_depth, value), default=0)
+    return 0
 
 
 def _roles(payload: dict[str, Any]) -> list[str]:

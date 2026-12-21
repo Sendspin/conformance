@@ -55,9 +55,16 @@ class Connection:
         if retry:
             self.came("client/pair-retry")
 
-    def dynamic(self, *, wrong_first: bool = True, finalize: bool = True) -> "Connection":
-        """Add a dynamic-code attempt: a wrong round when `wrong_first`, then a right one."""
+    def dynamic(
+        self, *, pending: bool = True, wrong_first: bool = True, finalize: bool = True
+    ) -> "Connection":
+        """
+        Add a dynamic-code attempt, held back first when `pending`: a wrong round when
+        `wrong_first`, then a right one.
+        """
         self.out("server/activate", DYNAMIC_ACTIVATION)
+        if pending:
+            self.came("client/pair-pending", {"pairing_index": 1})
         self.came("client/pair-init", {"pairing_index": 1, "commit_B": COMMIT})
         self.out("server/pair-init", {"nonce_A": "n" * 43})
         if wrong_first:
@@ -129,6 +136,7 @@ class DynamicTests(unittest.TestCase):
     def test_a_conformant_attempt_passes_every_machine_check(self) -> None:
         record = Connection().dynamic().record()
         findings = [
+            *checks.check_gated(record, 0, "PAIR-DYN-013"),
             *checks.check_commit(record, 0, checks.DYNAMIC),
             *checks.check_pairing_index(record, 0, "PAIR-DYN-002"),
             *checks.check_cpace_lengths(record, 0, "PAIR-DYN-003"),
@@ -136,7 +144,16 @@ class DynamicTests(unittest.TestCase):
             *checks.check_verification(record, 0, DYNAMIC_STAGES),
         ]
         self.assertEqual(set(verdicts(findings).values()), {Verdict.PASS}, findings)
-        self.assertEqual(len(findings), 8)
+        self.assertEqual(len(findings), 9)
+
+    def test_starting_with_no_pairing_window_open_fails(self) -> None:
+        record = Connection().dynamic(pending=False).record()
+        for check_id in ("PAIR-DYN-013", "PAIR-DYN-QR-010"):
+            with self.subTest(check_id):
+                finding = only(checks.check_gated(record, 0, check_id))
+                self.assertIs(finding.verdict, Verdict.FAIL)
+                self.assertIn("no pairing window open", finding.message)
+                self.assertIn("pairing.md:236", finding.spec_ref)
 
     def test_a_pair_init_without_commit_fails(self) -> None:
         connection = Connection()
@@ -340,7 +357,7 @@ class StaticTests(unittest.TestCase):
     def test_a_conformant_attempt_passes_every_machine_check(self) -> None:
         record = Connection().static().record()
         findings = [
-            *checks.check_static_pending(record, 0),
+            *checks.check_gated(record, 0, "PAIR-STATIC-001"),
             *checks.check_pairing_index(record, 0, "PAIR-STATIC-002"),
             *checks.check_static_shape(record, 0),
             *checks.check_static_order(record, 0),
@@ -351,7 +368,9 @@ class StaticTests(unittest.TestCase):
         self.assertEqual(len(findings), 7)
 
     def test_starting_with_the_window_closed_fails(self) -> None:
-        finding = only(checks.check_static_pending(Connection().static(pending=False).record(), 0))
+        finding = only(
+            checks.check_gated(Connection().static(pending=False).record(), 0, "PAIR-STATIC-001")
+        )
         self.assertIs(finding.verdict, Verdict.FAIL)
         self.assertIn("no pairing window open", finding.message)
 
@@ -388,7 +407,7 @@ class LockoutTests(unittest.TestCase):
         connection.came(sixth, {"pairing_index": 1})
         return checks.check_lockout(connection.record(), 0)
 
-    def test_a_window_closed_by_five_failures_holds_the_sixth_back(self) -> None:
+    def test_a_window_exhausted_by_five_failures_holds_the_sixth_back(self) -> None:
         findings = self.lockout(aborts=5, sixth="client/pair-pending")
         self.assertEqual([f.verdict for f in findings], [Verdict.PASS, Verdict.PASS])
 

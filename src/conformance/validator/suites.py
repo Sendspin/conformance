@@ -787,14 +787,18 @@ _P1 = (
 _INSTRUCTIONS = {
     "P1": _P1,
     "P2 QR": (
-        "The validator starts pairing with a dynamic code in the QR format. Scan the QR your "
-        "app shows and paste its text. The validator enters a wrong code first, which your "
-        "app must reject, then the right one."
+        "Make sure your device's pairing window is CLOSED: do not trigger pairing yet. The "
+        "validator starts pairing with a dynamic code in the QR format, which your app must "
+        "hold back until you trigger pairing on it. Then scan the QR your app shows and paste "
+        "its text. The validator enters a wrong code first, which your app must reject, then "
+        "the right one."
     ),
     "P2": (
-        "The validator starts pairing with a dynamic code. Your app shows (or speaks) a "
-        "6-digit code: you type it, then a wrong code on purpose, which your app must "
-        "reject, then the right code again."
+        "Make sure your device's pairing window is CLOSED: do not trigger pairing yet. The "
+        "validator starts pairing with a dynamic code, which your app must hold back until "
+        "you trigger pairing on it. Your app then shows (or speaks) a 6-digit code: you type "
+        "it, then a wrong code on purpose, which your app must reject, then the right code "
+        "again."
     ),
     "P3": (
         "Make sure your device's pairing window is CLOSED: do not open it yet. The validator "
@@ -811,8 +815,8 @@ _INSTRUCTIONS = {
     ),
     "P3 lockout": (
         "Opt-in, changes your device's state: the validator makes five attempts with wrong "
-        "static codes, which must close your device's pairing window, then checks a sixth is "
-        "held back. Answer n to leave this step out."
+        "static codes, which must exhaust your device's pairing window, then checks a sixth "
+        "is held back. Answer n to leave this step out."
     ),
 }
 _R1 = "The validator reconnects; your app must match the long-term PSK from pairing."

@@ -101,17 +101,39 @@ _REFS: tuple[tuple[str, str | None], ...] = (
     (r"client/state omitted required player timing fields", "roles/player/v1.md:47-49"),
     (r"client/state omitted required supported_commands", "roles/player/v1.md:50"),
     (r"client/state omitted the required 'available' field", "messaging.md:381"),
+    (r"client/state omitted the required client name", "messaging.md:388"),
+    (r"client/state omitted the required client supported_commands", "messaging.md:387"),
     (r"client/state omitted volume despite declaring the volume command", "roles/player/v1.md:45"),
     (
         r"client/state preferred a format not in the client's declared supported_formats",
         "roles/player/v1.md:51",
     ),
     (r"client/state reported available: false before client-stream/end", "roles/source/v1.md:75"),
+    (r"client/state reported a client name over (\d+) bytes", "messaging.md:388"),
+    (
+        r"client/state reported an invalid multichannel_group: has (\d+) speakers, not 1-(\d+)",
+        "roles/player/v1.md:59",
+    ),
+    (
+        r"client/state reported an invalid multichannel_group: has a channel over (\d+) bytes",
+        "roles/player/v1.md:60",
+    ),
+    (
+        r"client/state reported an invalid multichannel_group: id is not 43 base64url characters",
+        "roles/player/v1.md:57",
+    ),
+    (
+        r"client/state reported an invalid multichannel_group: name is over (\d+) bytes",
+        "roles/player/v1.md:58",
+    ),
+    (r"client/state reported min_buffer_ms above (\d+)", "roles/player/v1.md:49"),
     (
         r"client/state requested visualizer 'spectrum' without a spectrum configuration",
         "roles/visualizer/v1.md:28",
     ),
     (r"client/state sent a non-positive visualizer rate_max", "roles/visualizer/v1.md:27"),
+    (r"client/state source object omitted the required signal", "roles/source/v1.md:34"),
+    (r"client/state source object reported a name over (\d+) bytes", "roles/source/v1.md:36"),
     (r"client/state source signal sent without line_sense support", "roles/source/v1.md:34"),
     (
         r"client/state used legacy player\.state instead of top-level available",

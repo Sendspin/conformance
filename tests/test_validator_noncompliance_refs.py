@@ -65,6 +65,22 @@ class NoncomplianceRefsTests(unittest.TestCase):
             "messaging.md:377",
         )
 
+    def test_reasons_composed_from_a_helper_are_mapped(self) -> None:
+        for reason, ref in {
+            "client/state reported a client name over 64 bytes": "messaging.md:388",
+            "client/state omitted the required client supported_commands": "messaging.md:387",
+            "client/state reported min_buffer_ms above 5000": "roles/player/v1.md:49",
+            "client/state reported an invalid multichannel_group: has 9 speakers, not 1-8": (
+                "roles/player/v1.md:59"
+            ),
+            "client/state reported an invalid multichannel_group: has a channel over 32 bytes": (
+                "roles/player/v1.md:60"
+            ),
+            "client/state source object omitted the required signal": "roles/source/v1.md:34",
+        }.items():
+            with self.subTest(reason):
+                self.assertEqual(spec_ref_for(reason), ref)
+
     def test_rules_rc2_does_not_make_have_no_reference(self) -> None:
         self.assertIsNone(spec_ref_for("sent a stream/request-format without a role object"))
 

@@ -28,7 +28,7 @@ SPEC_REFS = {
     "PAIR-PSK-002": "pairing.md:86-95",
     "PAIR-PSK-003": "pairing.md:79, pairing.md:83, connection.md:154-158",
     "PAIR-PSK-004": "pairing.md:59, pairing.md:84, pairing.md:332, pairing.md:343-346",
-    "PAIR-PSK-005": "pairing.md:59, pairing.md:393-395",
+    "PAIR-PSK-005": "pairing.md:59, pairing.md:308, pairing.md:393-395",
     "PAIR-PSK-006": "pairing.md:3, pairing.md:23, connection.md:154-158",
     "PAIR-PSK-007": "messaging.md:316-318, connection.md:158",
     "POSTPAIR-001": "connection.md:126-128, pairing.md:23",

@@ -1,5 +1,5 @@
 """
-`sendspin-validate` finds no fault in the bundled aiosendspin client.
+`sendspin-validate` finds no fault in the bundled aiosendspin client, but for KNOWN_FAILURES.
 
 Runs the real console script against a known-good client in both connection
 directions over localhost, through the opening checks and every suite, so the
@@ -80,6 +80,14 @@ STATIC_PAIRING_CHECKS = {
     "PAIR-CTL-001",
     "PAIR-CTL-002",
 }
+# Checks the bundled client is known to fail, where aiosendspin 14.0.0 trails rc2. The
+# tests pin these verdicts until the bundled client catches up.
+# It sends its initial client/state before any clock-sync burst (messaging.md:124).
+KNOWN_OPENING_FAILURES = {"CORE-STATE-004"}
+# It gates a dynamic-code attempt on a pairing window only at the round limit, where
+# rc2 gates every one (pairing.md:236).
+KNOWN_DYNAMIC_FAILURES = {"PAIR-DYN-013", "PAIR-DYN-QR-010"}
+KNOWN_FAILURES = KNOWN_OPENING_FAILURES | KNOWN_DYNAMIC_FAILURES
 # Suite checks the bundled client must pass; U4 is opt-in and runs in its own test.
 SUITE_CHECKS = {
     "UNPAIRED-001",
@@ -204,7 +212,9 @@ class Operator:
     async def _act(self, line: str) -> None:
         if "[auto-answered, hidden]" in line and "WRONG" not in line:
             await self._type(await self._secret(line))
-        elif line.startswith(("[P3 window]", "[P3 lockout window]", "[P4 timeout window]")):
+        elif line.startswith(
+            ("[P2 window]", "[P3 window]", "[P3 lockout window]", "[P4 timeout window]")
+        ):
             self.client.open_pairing_window()
         elif line.startswith(("[U2]", "[U4]")):
             await self.client.set_unpaired_access(enabled=False)
@@ -475,16 +485,29 @@ class ValidatorSelfTest(unittest.IsolatedAsyncioTestCase):
         return json.loads((run / "report.json").read_text())
 
     async def _finish(self, operator: Operator, *, expected: set[str] = SUITE_CHECKS) -> dict:
-        """Return the run's report after checking it is clean and passed `expected`."""
+        """
+        Return the run's report after checking it passed `expected`, and is clean but
+        for the known failures of the steps it ran.
+        """
         report = await self._report(operator)
         transcript = self.transcript
         if any(check.startswith("POSTPAIR-") for check in expected):
             self.assertTrue(operator.long_term_psks, transcript)
-        faults = [f for f in report["findings"] if f["verdict"] in {"FAIL", "TOOL_ERROR"}]
+        verdicts = {f["id"]: f["verdict"] for f in report["findings"]}
+        # A known failure is pinned wherever its step ran; elsewhere the check is N/A.
+        known = {check for check in KNOWN_FAILURES if verdicts.get(check, "N/A") != "N/A"}
+        self.assertEqual({verdicts[check] for check in known}, {"FAIL"} if known else set())
+        faults = [
+            f
+            for f in report["findings"]
+            if f["verdict"] in {"FAIL", "TOOL_ERROR"} and f["id"] not in known
+        ]
         self.assertEqual(faults, [], transcript)
-        self.assertEqual(self.returncode, 0, transcript)
+        self.assertEqual(self.returncode, 1 if known else 0, transcript)
         passed = {f["id"] for f in report["findings"] if f["verdict"] == "PASS"}
         self.assertLessEqual(OPENING_CHECKS | expected, passed, transcript)
+        dynamic = KNOWN_DYNAMIC_FAILURES if "PAIR-DYN-001" in expected else set()
+        self.assertEqual(known, KNOWN_OPENING_FAILURES | dynamic, transcript)
         self.assertEqual(report["client"]["name"], "Validator Self-Test")
         self.assertEqual(report["client"]["client_id"], self.identity.peer_id)
         self.assertEqual(report["spec"], "1.0.0-rc2")
