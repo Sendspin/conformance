@@ -980,24 +980,22 @@ dependencies = [
     { name = "mashumaro" },
     { name = "noiseprotocol" },
     { name = "numpy" },
-    { name = "orjson" },
     { name = "pillow" },
     { name = "zeroconf" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9.2" },
+    { name = "aiohttp", specifier = ">=3.14.3" },
     { name = "aiosendspin", extras = ["server"] },
     { name = "av", specifier = ">=15.0.0" },
     { name = "cpace", specifier = ">=0.1.0" },
-    { name = "cryptography", specifier = ">=42" },
+    { name = "cryptography", specifier = ">=44.0.1" },
     { name = "mashumaro", specifier = ">=3.14" },
     { name = "noiseprotocol", specifier = ">=0.3.1" },
-    { name = "numpy", specifier = ">=1.26.0" },
-    { name = "orjson", specifier = ">=3.10.0" },
-    { name = "pillow", specifier = ">=11.0.0" },
-    { name = "zeroconf", specifier = ">=0.147" },
+    { name = "numpy", specifier = ">=2.1" },
+    { name = "pillow", specifier = ">=12.3.0" },
+    { name = "zeroconf", specifier = ">=0.149.16" },
 ]
 
 [[package]]

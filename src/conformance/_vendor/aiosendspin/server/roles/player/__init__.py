@@ -3,7 +3,9 @@
 from conformance._vendor.aiosendspin.models.player import ClientHelloPlayerSupport
 from conformance._vendor.aiosendspin.server.roles.player.audio_transformers import FlacEncoder, PcmPassthrough
 from conformance._vendor.aiosendspin.server.roles.player.events import (
+    ClientFormatChangedEvent,
     MinBufferChangedEvent,
+    MultichannelGroupChangedEvent,
     OutputDelayChangedEvent,
     PlayerGroupEvent,
     PlayerGroupMuteChangedEvent,
@@ -31,8 +33,10 @@ register_role_support_spec(
 )
 
 __all__ = [
+    "ClientFormatChangedEvent",
     "FlacEncoder",
     "MinBufferChangedEvent",
+    "MultichannelGroupChangedEvent",
     "OutputDelayChangedEvent",
     "PcmPassthrough",
     "PlayerGroupEvent",

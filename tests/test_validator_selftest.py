@@ -352,26 +352,12 @@ class ValidatorSelfTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verdicts["PAIR-PSK-007"], "PASS", self.transcript)
 
     async def test_inadmissible_activation(self) -> None:
-        """
-        U4 fails the bundled client, which answers with the wrong goodbye reason.
-
-        It decides messaging.md:253's rule 1 on the activity set and roles alone, so it
-        says 'pairing_required'. rc1 counts the pairing method as part of being
-        admissible (messaging.md:247, :251), which no unpaired access fixes here, so
-        rule 2's 'unauthorized' applies. The test pins that verdict until either side
-        changes.
-        """
+        """U4 passes the bundled client, which refuses the activation as 'unauthorized'."""
         url = await self._listen()
-        report = await self._report(
-            await self._run(None, "--connect", url, "--suite", "unpaired", "--fault-injection")
+        operator = await self._run(
+            None, "--connect", url, "--suite", "unpaired", "--fault-injection"
         )
-        self.assertEqual(self.returncode, 1, self.transcript)
-        verdicts = {f["id"]: f["verdict"] for f in report["findings"]}
-        for check in ("UNPAIRED-001", "UNPAIRED-002", "UNPAIRED-003"):
-            self.assertEqual(verdicts[check], "PASS", self.transcript)
-        self.assertEqual(verdicts["UNPAIRED-004"], "FAIL", self.transcript)
-        u4 = next(f for f in report["findings"] if f["id"] == "UNPAIRED-004")
-        self.assertIn("'pairing_required', not 'unauthorized'", u4["message"])
+        await self._finish(operator, expected={f"UNPAIRED-00{n}" for n in range(1, 5)})
 
     async def test_client_that_ignores_unpair_fails(self) -> None:
         url = await self._listen()

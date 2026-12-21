@@ -16,7 +16,6 @@ from enum import StrEnum
 
 from aiohttp import ClientConnectionError, ClientResponseError
 
-from conformance._vendor.aiosendspin.models.types import ConnectionReason
 from conformance._vendor.aiosendspin.noise import Identity
 from conformance._vendor.aiosendspin.server import (
     ClientConnectedEvent,
@@ -201,9 +200,7 @@ async def _connect(
     try:
         async with asyncio.timeout(options.connect_timeout_s):
             # Declaring playback wins admission over a server that holds the client idle.
-            await server.connect_to_client_and_wait(
-                url, connection_reason=ConnectionReason.PLAYBACK
-            )
+            await server.connect_to_client_and_wait(url, for_playback=True)
             await recorder.wait_until(lambda: bool(recorder.frames))
     except (ClientConnectionError, ClientResponseError, TimeoutError) as err:
         prompter.instruct(f"Could not connect to {url}: {err or type(err).__name__}")
