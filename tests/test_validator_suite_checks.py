@@ -414,7 +414,7 @@ class PostPairingTests(unittest.TestCase):
 
 
 class SpecRefTests(unittest.TestCase):
-    def test_every_check_cites_an_rc1_file_and_line(self) -> None:
+    def test_every_check_cites_an_rc2_file_and_line(self) -> None:
         for check_id, ref in suite_checks.SPEC_REFS.items():
             with self.subTest(check_id=check_id):
                 self.assertRegex(ref, r"^[a-z/0-9]+\.md:\d+(-\d+)?(, [a-z/0-9]+\.md:\d+(-\d+)?)*$")

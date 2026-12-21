@@ -487,7 +487,7 @@ class ValidatorSelfTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(OPENING_CHECKS | expected, passed, transcript)
         self.assertEqual(report["client"]["name"], "Validator Self-Test")
         self.assertEqual(report["client"]["client_id"], self.identity.peer_id)
-        self.assertEqual(report["spec"], "1.0.0-rc1")
+        self.assertEqual(report["spec"], "1.0.0-rc2")
         self.assertEqual(report["aiosendspin"], bundled_aiosendspin())
         return report
 

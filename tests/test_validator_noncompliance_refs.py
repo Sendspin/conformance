@@ -52,20 +52,20 @@ class NoncomplianceRefsTests(unittest.TestCase):
     def test_composed_reasons_are_mapped(self) -> None:
         self.assertEqual(
             spec_ref_for("initial client/state has an active player role but no player state"),
-            "messaging.md:297",
+            "messaging.md:377",
         )
         self.assertEqual(
             spec_ref_for("client/hello sent support objects for unlisted roles: player@v1"),
-            "messaging.md:216-218",
+            "messaging.md:292-293",
         )
         self.assertEqual(
             spec_ref_for(
                 "did not send the player client/state object after server/activate in time"
             ),
-            "messaging.md:297",
+            "messaging.md:377",
         )
 
-    def test_rules_rc1_does_not_make_have_no_reference(self) -> None:
+    def test_rules_rc2_does_not_make_have_no_reference(self) -> None:
         self.assertIsNone(spec_ref_for("sent a stream/request-format without a role object"))
 
     def test_unknown_reason_raises(self) -> None:

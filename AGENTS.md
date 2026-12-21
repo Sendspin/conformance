@@ -302,7 +302,7 @@ interoperated, not proof that either followed the specification.
 `sendspin-validate` checks a Sendspin client app on its own, without an adapter. It
 is a strict Sendspin server, built on a bundled copy of aiosendspin, that your app
 connects to. It records every frame, checks what the client sends against spec
-`1.0.0-rc1`, and writes a report. Install it on Linux or macOS with:
+`1.0.0-rc2`, and writes a report. Install it on Linux or macOS with:
 
 ```sh
 curl -LsSf https://raw.githubusercontent.com/Sendspin/conformance/main/scripts/install-sendspin-validate.sh | sh

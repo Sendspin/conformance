@@ -373,7 +373,7 @@ class SessionTests(unittest.TestCase):
         [strict] = [f for f in findings if f.id == checks.STRICT_CHECK_ID]
         self.assertIs(strict.verdict, Verdict.PASS)
 
-    def test_rejection_rc1_does_not_make_is_a_tool_error(self) -> None:
+    def test_rejection_rc2_does_not_make_is_a_tool_error(self) -> None:
         for reason in (
             "sent a stream/request-format without a role object",
             "a reason nobody mapped",
