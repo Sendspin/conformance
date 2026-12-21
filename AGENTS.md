@@ -302,7 +302,7 @@ interoperated, not proof that either followed the specification.
 `sendspin-validate` checks a Sendspin client app on its own, without an adapter. It
 is a strict Sendspin server, built on a bundled copy of aiosendspin, that your app
 connects to. It records every frame, checks what the client sends against spec
-`1.0.0-rc1`, and writes a report. Install it on Linux or macOS with:
+`1.0.0-rc2`, and writes a report. Install it on Linux or macOS with:
 
 ```sh
 curl -LsSf https://raw.githubusercontent.com/Sendspin/conformance/main/scripts/install-sendspin-validate.sh | sh
@@ -347,10 +347,12 @@ It then walks you through the suites `--suite` names, in this order (default: al
   no client may accept, runs only with `--fault-injection`.
 - `pairing`: each method your app's `client/hello` offers, in this order, with the
   checks of a method it does not offer reported `N/A`:
-  - P2 in the QR format: you paste the text of the QR your app shows.
+  - P2 in the QR format: the validator first asks with no pairing window open, then
+    you trigger pairing on your device and paste the text of the QR your app shows.
   - P1, pairing with the token (`SP:…`) you paste from your app or leaflet, through
     both re-handshakes.
-  - P2 in the digits format: you type the 6-digit code your app shows or speaks, then
+  - P2 in the digits format: gated on the pairing window in the same way. You type the
+    6-digit code your app shows or speaks, then
     a wrong one on purpose, which your app must reject, then the right one again. The
     validator names a random non-English language in `server/hello`, and asks which
     language a speaking app used.
@@ -359,7 +361,7 @@ It then walks you through the suites `--suite` names, in this order (default: al
   - P4: the validator cancels an attempt, which your app must drop cleanly. Then, if
     you opt in at its prompt, it leaves one idle until your app times it out, which
     takes about two minutes.
-  - P3 lockout, if you opt in at its prompt: five wrong static codes, which must close
+  - P3 lockout, if you opt in at its prompt: five wrong static codes, which must exhaust
     your device's pairing window, then a sixth attempt your app must hold back.
 - `post-pairing`: R1 reconnecting paired; R3 accepting the Sentinel once the validator
   forgets the pairing; R5 keeping the pairing and output delay across a full restart;

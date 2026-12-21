@@ -1,5 +1,6 @@
 """The validator's machine checks judge hand-built frame sequences correctly."""
 
+import dataclasses
 import unittest
 from typing import Any
 
@@ -48,6 +49,17 @@ def frame(
     )
 
 
+# A valid clock-sync burst: each client/time answered before the next is sent.
+BURST = [
+    step
+    for n in range(checks.VALID_BURST_MESSAGES)
+    for step in (
+        ("in", "transport", f"client/time#{n}", {"client_transmitted": n}),
+        ("out", "transport", f"server/time#{n}", {"client_transmitted": n}),
+    )
+]
+
+
 def session(**replace: Any) -> list[tuple[str, str, str, Any]]:
     """
     Return a known-good opening exchange as (direction, phase, type, payload) steps.
@@ -67,6 +79,7 @@ def session(**replace: Any) -> list[tuple[str, str, str, Any]]:
             "server/activate",
             {"activities": ["playback"], "active_roles": ACTIVE_ROLES},
         ),
+        *BURST,
         ("in", "transport", "client/state", GOOD_STATE),
         ("in", "transport", "client/time", {"client_transmitted": 123}),
     ]
@@ -216,27 +229,69 @@ class HelloTests(CheckTestCase):
         self.assert_verdict(checks.check_hello_support_objects, missing, Verdict.FAIL)
         unlisted = self.hello(**{"visualizer@v1_support": {}})
         self.assert_verdict(checks.check_hello_support_objects, unlisted, Verdict.FAIL)
+        source = self.hello(supported_roles=[*GOOD_HELLO["supported_roles"], "source@v1"])
+        self.assert_verdict(checks.check_hello_support_objects, source, Verdict.PASS)
 
     def test_roles(self) -> None:
         self.assert_verdict(checks.check_hello_roles, self.hello(), Verdict.PASS)
-        for roles in (["player"], ["player@v1", "@v1"], ["player v1@v1"], "player@v1"):
+        for roles in (
+            ["player"],
+            ["player@v1", "@v1"],
+            ["player v1@v1"],
+            "player@v1",
+            [f"{'r' * 62}@v1"],
+            ['pl"ayer@v1'],
+            ["pl\\ayer@v1"],
+            ["pläyer@v1"],
+        ):
             with self.subTest(roles=roles):
                 connection = self.hello(supported_roles=roles)
                 self.assert_verdict(checks.check_hello_roles, connection, Verdict.FAIL)
+
+    def test_longest_role_identifier_passes(self) -> None:
+        connection = self.hello(supported_roles=[f"_{'r' * 60}@v1"])
+        self.assert_verdict(checks.check_hello_roles, connection, Verdict.PASS)
+
+    def test_limits(self) -> None:
+        self.assert_verdict(checks.check_hello_limits, self.hello(), Verdict.PASS)
+        at_the_limit = self.hello(name="é" * 32, device_info={"product_name": "p" * 64})
+        self.assert_verdict(checks.check_hello_limits, at_the_limit, Verdict.PASS)
+        deep: Any = 1
+        for _ in range(checks.HELLO_MAX_DEPTH - 1):
+            deep = [deep]
+        for case, changes in {
+            "name": {"name": "é" * 33},
+            "device_info": {"device_info": {"manufacturer": "m" * 65}},
+            "nesting": {"_acme_extra": deep},
+        }.items():
+            with self.subTest(case):
+                self.assert_verdict(checks.check_hello_limits, self.hello(**changes), Verdict.FAIL)
+        connection = self.hello()
+        frames = tuple(
+            dataclasses.replace(f, size=checks.HELLO_MAX_BYTES + 2)
+            if f.type == "client/hello"
+            else f
+            for f in connection.frames
+        )
+        oversized = dataclasses.replace(connection, frames=frames)
+        self.assert_verdict(checks.check_hello_limits, oversized, Verdict.FAIL)
 
     def test_pair_methods(self) -> None:
         self.assert_verdict(checks.check_hello_pair_methods, self.hello(), Verdict.PASS)
         reserved = self.hello(supported_pair_methods={"pairing_psk": {}, "future_method": 1})
         self.assert_verdict(checks.check_hello_pair_methods, reserved, Verdict.PASS)
+        both_code_methods = self.hello(
+            supported_pair_methods={
+                "pairing_psk": {},
+                "static_pairing_code": {},
+                "dynamic_pairing_code": {"out_channels": ["display"], "formats": ["digits"]},
+            }
+        )
+        self.assert_verdict(checks.check_hello_pair_methods, both_code_methods, Verdict.PASS)
         bad_methods = {
             "missing": None,
             "list": ["pairing_psk"],
             "no pairing_psk": {"static_pairing_code": {}},
-            "two code methods": {
-                "pairing_psk": {},
-                "static_pairing_code": {},
-                "dynamic_pairing_code": {"out_channels": ["display"], "formats": ["digits"]},
-            },
             "descriptor not an object": {"pairing_psk": []},
             "undefined descriptor field": {"pairing_psk": {"hint": "x"}},
             "locations not strings": {"pairing_psk": {"locations": [1]}},
@@ -270,6 +325,7 @@ class HelloTests(CheckTestCase):
             "top level": {"version": 1},
             "unversioned support": {"player_support": {}},
             "role without a support object": {"controller@v1_support": {}},
+            "removed source support object": {"source@v1_support": {}},
             "device_info": {"device_info": {"serial": "1"}},
             "unpaired_access": {"unpaired_access": {"enabled": True, "pin": "1"}},
         }.items():
@@ -299,6 +355,7 @@ class HelloTests(CheckTestCase):
             checks.check_hello_pair_methods,
             checks.check_hello_unpaired_access,
             checks.check_hello_fields,
+            checks.check_hello_limits,
         ):
             with self.subTest(check.__name__):
                 self.assert_verdict(check, connection, Verdict.NOT_APPLICABLE)
@@ -336,6 +393,20 @@ class StateTests(CheckTestCase):
         artwork = record(session(client_state={**GOOD_STATE, "artwork": {"channels": []}}))
         self.assert_verdict(checks.check_state_role_objects, artwork, Verdict.FAIL)
 
+    def test_initial_state_waits_for_clock_sync(self) -> None:
+        check = checks.check_initial_state_after_clock_sync
+        self.assert_verdict(check, record(session()), Verdict.PASS)
+        early = [step for step in session() if step[2] != "server/time"]
+        self.assert_verdict(check, record(early), Verdict.FAIL)
+        short = session(**{"client_time_7": None, "server_time_7": None})
+        self.assert_verdict(check, record(short), Verdict.FAIL)
+        self.assert_verdict(check, record(session(client_state=None)), Verdict.NOT_APPLICABLE)
+        display = session(
+            server_activate={"activities": ["playback"], "active_roles": ["metadata@v1"]}
+        )
+        unsynced = [step for step in display if step[2] != "server/time"]
+        self.assert_verdict(check, record(unsynced), Verdict.NOT_APPLICABLE)
+
     def test_role_objects_count_every_earlier_activation(self) -> None:
         steps = session()
         steps.insert(7, ("out", "transport", "server/activate", {"active_roles": []}))
@@ -349,9 +420,8 @@ class TimeTests(CheckTestCase):
             with self.subTest(value=value):
                 connection = record(session(client_time={"client_transmitted": value}))
                 self.assert_verdict(checks.check_time_integer, connection, Verdict.FAIL)
-        self.assert_verdict(
-            checks.check_time_integer, record(session(client_time=None)), Verdict.NOT_APPLICABLE
-        )
+        silent = [step for step in session() if step[2] != "client/time"]
+        self.assert_verdict(checks.check_time_integer, record(silent), Verdict.NOT_APPLICABLE)
 
 
 class SessionTests(unittest.TestCase):
@@ -373,8 +443,11 @@ class SessionTests(unittest.TestCase):
         [strict] = [f for f in findings if f.id == checks.STRICT_CHECK_ID]
         self.assertIs(strict.verdict, Verdict.PASS)
 
-    def test_rejection_rc1_does_not_make_is_a_tool_error(self) -> None:
-        for reason in ("sent an unsolicited management/result", "a reason nobody mapped"):
+    def test_rejection_rc2_does_not_make_is_a_tool_error(self) -> None:
+        for reason in (
+            "sent a stream/request-format without a role object",
+            "a reason nobody mapped",
+        ):
             with self.subTest(reason=reason):
                 findings = judge_session(self.frames(), [rejection(reason)], [], connection=1)
                 [strict] = [f for f in findings if f.id == checks.STRICT_CHECK_ID]

@@ -7,14 +7,19 @@ SendspinServer is the core of the music listening experience, responsible for:
 """
 
 __all__ = [
+    "WITHHOLD_ROLES_QUERY_PARAM",
     "AudioCodec",
     "AudioFormat",
     "ClientAddedEvent",
+    "ClientAvailabilityChangedEvent",
     "ClientConnectedEvent",
     "ClientCredentialMismatchEvent",
     "ClientDisconnectedEvent",
     "ClientEvent",
+    "ClientFormatChangedEvent",
     "ClientGroupChangedEvent",
+    "ClientLeftGroupEvent",
+    "ClientNameChangedEvent",
     "ClientRemovedEvent",
     "ClientRoleEvent",
     "ClientUpdatedEvent",
@@ -32,6 +37,7 @@ __all__ = [
     "GroupRoleEvent",
     "GroupStateChangedEvent",
     "MinBufferChangedEvent",
+    "MultichannelGroupChangedEvent",
     "NoncomplianceObserver",
     "ObservedFrame",
     "ObservedNoncompliance",
@@ -42,6 +48,7 @@ __all__ = [
     "SendspinGroup",
     "SendspinServer",
     "SignalState",
+    "SourceNameChangedEvent",
     "SourceSignalChangedEvent",
     "SourceStream",
     "SourceStreamEndedEvent",
@@ -54,10 +61,19 @@ from conformance._vendor.aiosendspin.noise.wire import FrameDirection, FramePhas
 
 from .audio import AudioFormat
 from .client import ConnectionSecurity, DisconnectBehaviour, SendspinClient
-from .connection import FrameObserver, NoncomplianceObserver, ObservedFrame, ObservedNoncompliance
+from .connection import (
+    WITHHOLD_ROLES_QUERY_PARAM,
+    FrameObserver,
+    NoncomplianceObserver,
+    ObservedFrame,
+    ObservedNoncompliance,
+)
 from .events import (
+    ClientAvailabilityChangedEvent,
     ClientEvent,
     ClientGroupChangedEvent,
+    ClientLeftGroupEvent,
+    ClientNameChangedEvent,
     ClientRoleEvent,
     GroupDeletedEvent,
     GroupEvent,
@@ -70,12 +86,15 @@ from .group import (
     SendspinGroup,
 )
 from .roles.player.events import (
+    ClientFormatChangedEvent,
     MinBufferChangedEvent,
+    MultichannelGroupChangedEvent,
     OutputDelayChangedEvent,
     RequiredLeadTimeChangedEvent,
     VolumeChangedEvent,
 )
 from .roles.source import (
+    SourceNameChangedEvent,
     SourceSignalChangedEvent,
     SourceStream,
     SourceStreamEndedEvent,

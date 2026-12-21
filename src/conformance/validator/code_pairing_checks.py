@@ -3,7 +3,7 @@ Machine and human checks for pairing with a code: steps P2, P3 and P4.
 
 Each machine check is a pure function of the `ConnectionRecord` of the connection
 its step ran on, judged from frame `since`, the last one recorded before the step
-began. References are to the Sendspin spec at tag `1.0.0-rc1`. The server verifies
+began. References are to the Sendspin spec at tag `1.0.0-rc2`. The server verifies
 `client/pair-confirm` inside aiosendspin, which ends a failed attempt with an
 exception and no frame, so those checks read the PAIRING_FAILED event the step
 recorded from it.
@@ -36,35 +36,39 @@ from .suite_checks import (
 # The check id prefix of each walkthrough; QR-format dynamic pairing has its own ids.
 DYNAMIC, DYNAMIC_QR, STATIC, CONTROL = "PAIR-DYN", "PAIR-DYN-QR", "PAIR-STATIC", "PAIR-CTL"
 _DYNAMIC_REFS = {
-    "001": "pairing.md:122, pairing.md:147, pairing.md:341",
-    "002": "pairing.md:327, pairing.md:333, pairing.md:340",
-    "003": "pairing.md:284-289, pairing.md:299, pairing.md:382, pairing.md:391",
-    "004": "pairing.md:171, pairing.md:183-185, pairing.md:375",
-    "005": "pairing.md:173-175, pairing.md:179",
-    "006": "pairing.md:176, pairing.md:179, pairing.md:303",
-    "007": "pairing.md:177, pairing.md:179, pairing.md:303",
-    "008": "pairing.md:3, pairing.md:179, pairing.md:299, pairing.md:391",
+    "001": "pairing.md:122, pairing.md:147, pairing.md:346",
+    "002": "pairing.md:332, pairing.md:338, pairing.md:345",
+    "003": "pairing.md:289-294, pairing.md:304, pairing.md:387, pairing.md:396",
+    "004": "pairing.md:173, pairing.md:185-187, pairing.md:380",
+    "005": "pairing.md:175-177, pairing.md:181",
+    "006": "pairing.md:178, pairing.md:181, pairing.md:308",
+    "007": "pairing.md:179, pairing.md:181, pairing.md:308",
+    "008": "pairing.md:3, pairing.md:181, pairing.md:304, pairing.md:396",
 }
+# The dynamic flow's attempts are gated on a pairing window, as the static flow's are.
+_GATING_REF = "pairing.md:105, pairing.md:171, pairing.md:236, pairing.md:242"
 SPEC_REFS = {
     **{f"{DYNAMIC}-{n}": ref for n, ref in _DYNAMIC_REFS.items()},
     **{f"{DYNAMIC_QR}-{n}": ref for n, ref in _DYNAMIC_REFS.items()},
-    "PAIR-DYN-009": "pairing.md:242",
-    "PAIR-DYN-010": "pairing.md:171",
-    "PAIR-DYN-011": "pairing.md:161, pairing.md:314",
-    "PAIR-DYN-012": "pairing.md:161, messaging.md:193",
-    "PAIR-DYN-QR-009": "pairing.md:163, pairing.md:262-268",
-    "PAIR-STATIC-001": "pairing.md:232, pairing.md:238, pairing.md:331",
-    "PAIR-STATIC-002": "pairing.md:327, pairing.md:333, pairing.md:340",
-    "PAIR-STATIC-003": "pairing.md:323, pairing.md:341, pairing.md:382",
-    "PAIR-STATIC-004": "pairing.md:238, pairing.md:338",
-    "PAIR-STATIC-005": "pairing.md:284-289, pairing.md:299, pairing.md:391",
-    "PAIR-STATIC-006": "pairing.md:224, pairing.md:226",
-    "PAIR-STATIC-007": "pairing.md:3, pairing.md:226, pairing.md:299, pairing.md:391",
-    "PAIR-STATIC-008": "pairing.md:242",
-    "PAIR-STATIC-009": "pairing.md:224, pairing.md:230",
-    "PAIR-STATIC-010": "pairing.md:230, pairing.md:232, pairing.md:238",
-    "PAIR-CTL-001": "pairing.md:39-43, pairing.md:401, pairing.md:408",
-    "PAIR-CTL-002": "pairing.md:35, pairing.md:404",
+    "PAIR-DYN-009": "pairing.md:247",
+    "PAIR-DYN-010": "pairing.md:173",
+    "PAIR-DYN-011": "pairing.md:161, pairing.md:319",
+    "PAIR-DYN-012": "pairing.md:161, messaging.md:269",
+    "PAIR-DYN-013": _GATING_REF,
+    "PAIR-DYN-QR-009": "pairing.md:163, pairing.md:267-273",
+    "PAIR-DYN-QR-010": _GATING_REF,
+    "PAIR-STATIC-001": "pairing.md:236, pairing.md:242, pairing.md:336",
+    "PAIR-STATIC-002": "pairing.md:332, pairing.md:338, pairing.md:345",
+    "PAIR-STATIC-003": "pairing.md:328, pairing.md:346, pairing.md:387",
+    "PAIR-STATIC-004": "pairing.md:242, pairing.md:343",
+    "PAIR-STATIC-005": "pairing.md:289-294, pairing.md:304, pairing.md:396",
+    "PAIR-STATIC-006": "pairing.md:228, pairing.md:230",
+    "PAIR-STATIC-007": "pairing.md:3, pairing.md:230, pairing.md:304, pairing.md:396",
+    "PAIR-STATIC-008": "pairing.md:247",
+    "PAIR-STATIC-009": "pairing.md:228, pairing.md:234",
+    "PAIR-STATIC-010": "pairing.md:234, pairing.md:236, pairing.md:242",
+    "PAIR-CTL-001": "pairing.md:39-43, pairing.md:406, pairing.md:413",
+    "PAIR-CTL-002": "pairing.md:35, pairing.md:409",
 }
 # The base64url length of each fixed-size field the client sends in a code flow.
 _CLIENT_FIELD_LENGTHS = {
@@ -77,7 +81,7 @@ _CLIENT_FIELD_LENGTHS = {
 _COMMIT_LENGTH = 43
 _PAIRING_STARTS = frozenset({"client/pair-init", "client/pair-pending"})
 _REFUSALS = frozenset({"pair/abort", "client/goodbye"})
-# How many failed attempts close a static pairing window.
+# How many failed attempts exhaust a static pairing window.
 LOCKOUT_ATTEMPTS = 5
 
 
@@ -295,7 +299,7 @@ def check_verification(
     """
     One finding per stage in `check_ids`: the server's checks of the last confirm.
 
-    They run in pairing.md:173-179 order, so a stage after a failed one is not
+    They run in pairing.md:175-181 order, so a stage after a failed one is not
     reached. The static flow has no commit and no binding, so it judges only
     CLIENT_KC and UNWRAP. Passing UNWRAP also needs the re-handshake onto the
     delivered PSK to have keyed the session.
@@ -353,7 +357,7 @@ def check_qr_token(text: str) -> list[Finding]:
     PAIR-DYN-QR-009: the text scanned from the client's QR is a version-1 pairing token.
 
     Decoding is lenient with what an operator types, but the client renders the token
-    itself, so it must be the exact string pairing.md:246-260 builds: `SP:`, version
+    itself, so it must be the exact string pairing.md:251-265 builds: `SP:`, version
     `1` and the 39-character body, from the QR alphanumeric set only.
     """
     try:
@@ -374,16 +378,22 @@ def check_qr_token(text: str) -> list[Finding]:
     return [_finding("PAIR-DYN-QR-009", Verdict.PASS, "the QR text is a version-1 pairing token")]
 
 
-def check_static_pending(record: ConnectionRecord, since: int) -> list[Finding]:
-    """PAIR-STATIC-001: with no pairing window open, the client answers with client/pair-pending."""
+def check_gated(record: ConnectionRecord, since: int, check_id: str) -> list[Finding]:
+    """
+    `check_id`: with no pairing window open, the client answers with client/pair-pending.
+
+    PAIR-STATIC-001 for the static code, PAIR-DYN-013 and PAIR-DYN-QR-010 for the
+    dynamic one. Judges the step's first pairing activation, which the validator sends
+    before it asks the user for the window gesture.
+    """
     activation = next(iter(_pairing_activations(record, since)), None)
     if activation is None:
-        return [_n_a("PAIR-STATIC-001", "the validator sent no pairing activation")]
+        return [_n_a(check_id, "the validator sent no pairing activation")]
     answer = first_inbound(record, activation, {*_PAIRING_STARTS, *_REFUSALS})
     if answer is not None and answer.type == "client/pair-pending":
         return [
             _finding(
-                "PAIR-STATIC-001",
+                check_id,
                 Verdict.PASS,
                 "the client held the attempt back with client/pair-pending until its window opened",
                 activation,
@@ -391,14 +401,14 @@ def check_static_pending(record: ConnectionRecord, since: int) -> list[Finding]:
             )
         ]
     if answer is None:
-        return [_unanswered(record, "PAIR-STATIC-001", "client/pair-pending")]
+        return [_unanswered(record, check_id, "client/pair-pending")]
     message = (
         "the client started the attempt with no pairing window open; if one was open, "
         "run the step again with it closed"
         if answer.type == "client/pair-init"
         else f"the client answered with {describe(answer)}, not client/pair-pending"
     )
-    return [_finding("PAIR-STATIC-001", Verdict.FAIL, message, activation, answer)]
+    return [_finding(check_id, Verdict.FAIL, message, activation, answer)]
 
 
 def check_static_shape(record: ConnectionRecord, since: int) -> list[Finding]:
@@ -462,7 +472,7 @@ def check_static_order(record: ConnectionRecord, since: int) -> list[Finding]:
 
 def check_lockout(record: ConnectionRecord, since: int) -> list[Finding]:
     """
-    PAIR-STATIC-009 and -010: five failed attempts close the window; a sixth is held back.
+    PAIR-STATIC-009 and -010: five failed attempts exhaust the window; a sixth is held back.
 
     Each of the first five pairing activations after `since` ran on a wrong code, which
     the client must end with pair/abort `pairing_code_mismatch`. The sixth must be
@@ -513,7 +523,7 @@ def check_lockout(record: ConnectionRecord, since: int) -> list[Finding]:
             _finding(
                 "PAIR-STATIC-010",
                 Verdict.PASS,
-                "the window closed: the sixth attempt was held back with client/pair-pending",
+                "the window was exhausted: the sixth attempt was held back with client/pair-pending",
                 sixth,
                 answer,
             ),
@@ -525,7 +535,7 @@ def check_lockout(record: ConnectionRecord, since: int) -> list[Finding]:
             "PAIR-STATIC-010",
             Verdict.FAIL,
             f"after {LOCKOUT_ATTEMPTS} failed attempts the client answered a sixth with {what}, "
-            "not client/pair-pending: the window stayed open",
+            "not client/pair-pending: the window still admitted an attempt",
             sixth,
             *(answer,) if answer is not None else (),
         ),
