@@ -71,7 +71,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--metadata-artist", default="Sendspin Conformance")
     parser.add_argument("--metadata-album-artist", default="Sendspin")
     parser.add_argument("--metadata-album", default="Protocol Fixtures")
-    parser.add_argument("--metadata-artwork-url", default="https://example.invalid/almost-silent.jpg")
     parser.add_argument("--metadata-year", type=int, default=2026)
     parser.add_argument("--metadata-track", type=int, default=1)
     parser.add_argument("--metadata-track-progress", type=int, default=12_000)
@@ -100,8 +99,6 @@ async def _wait_for_target_client(
     registry_path: Path,
     timeout_s: float,
 ) -> tuple[Any, str]:
-    from aiosendspin.models.types import ConnectionReason
-
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     fallback_attempted = False
@@ -117,7 +114,7 @@ async def _wait_for_target_client(
                 fallback_attempted = True
                 await server.connect_to_client_and_wait(
                     registry_url,
-                    connection_reason=ConnectionReason.PLAYBACK,
+                    for_playback=True,
                 )
                 continue
 
@@ -201,7 +198,6 @@ def _metadata_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "artist": args.metadata_artist,
         "album_artist": args.metadata_album_artist,
         "album": args.metadata_album,
-        "artwork_url": args.metadata_artwork_url,
         "year": args.metadata_year,
         "track": args.metadata_track,
         "progress": {
@@ -737,7 +733,6 @@ async def _run_metadata_scenario(
         artist=args.metadata_artist,
         album_artist=args.metadata_album_artist,
         album=args.metadata_album,
-        artwork_url=args.metadata_artwork_url,
         year=args.metadata_year,
         track=args.metadata_track,
         track_progress=args.metadata_track_progress,

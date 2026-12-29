@@ -36,7 +36,6 @@ struct CliOptions {
     let metadataArtist: String?
     let metadataAlbumArtist: String?
     let metadataAlbum: String?
-    let metadataArtworkURL: String?
     let metadataYear: String?
     let metadataTrack: String?
     let metadataRepeat: String?
@@ -102,7 +101,6 @@ struct CliOptions {
             metadataArtist: values["metadata-artist"],
             metadataAlbumArtist: values["metadata-album-artist"],
             metadataAlbum: values["metadata-album"],
-            metadataArtworkURL: values["metadata-artwork-url"],
             metadataYear: values["metadata-year"],
             metadataTrack: values["metadata-track"],
             metadataRepeat: values["metadata-repeat"],
@@ -320,7 +318,7 @@ func registerEndpoint(registryPath: String, name: String, url: String) throws {
 /// field (e.g. title) is always present.
 func metadataHasContent(_ m: TrackMetadata) -> Bool {
     m.title != nil || m.artist != nil || m.albumArtist != nil || m.album != nil
-        || m.artworkURL != nil || m.year != nil || m.track != nil || m.progress != nil
+        || m.year != nil || m.track != nil || m.progress != nil
 }
 
 // MARK: - Collected state
@@ -586,7 +584,6 @@ actor ConformanceCollector {
                 if let v = m.artist { received["artist"] = v }
                 if let v = m.albumArtist { received["album_artist"] = v }
                 if let v = m.album { received["album"] = v }
-                if let v = m.artworkURL { received["artwork_url"] = v }
                 if let v = m.year { received["year"] = v }
                 if let v = m.track { received["track"] = v }
                 if let p = m.progress {
@@ -639,6 +636,10 @@ actor ConformanceCollector {
 /// WebSocket framing. Replaces the library-internal `NWWebSocketTransport`
 /// that was demoted from the public API.
 actor ConformanceWebSocketTransport: SendspinTransport {
+    typealias ReceiveHandler = @Sendable (Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void
+    typealias MessageReceiver = @Sendable (@escaping ReceiveHandler) -> Void
+
+    private nonisolated let receiveMessage: MessageReceiver
     private var connection: NWConnection?
     /// `nonisolated` so the receive callback yields frames directly in arrival
     /// order — a per-frame `Task` hop would let independent tasks reorder frames.
@@ -664,7 +665,14 @@ actor ConformanceWebSocketTransport: SendspinTransport {
 
     init(connection: NWConnection) {
         self.connection = connection
+        receiveMessage = { handler in connection.receiveMessage(completion: handler) }
+        let (frameStream, frameCont) = AsyncStream<TransportFrame>.makeStream()
+        frames = frameStream
+        frameContinuation = frameCont
+    }
 
+    init(receiveMessage: @escaping MessageReceiver) {
+        self.receiveMessage = receiveMessage
         let (frameStream, frameCont) = AsyncStream<TransportFrame>.makeStream()
         frames = frameStream
         frameContinuation = frameCont
@@ -672,8 +680,7 @@ actor ConformanceWebSocketTransport: SendspinTransport {
 
     /// Begin pumping messages from the NWConnection into the async streams.
     func startReceiving() {
-        guard let connection else { return }
-        receiveNext(on: connection)
+        receiveNext()
     }
 
     func nextFrame() async -> TransportFrame? {
@@ -763,8 +770,9 @@ actor ConformanceWebSocketTransport: SendspinTransport {
 
     // MARK: - Private
 
-    private nonisolated func receiveNext(on connection: NWConnection) {
-        connection.receiveMessage { [weak self] content, context, _, error in
+    private nonisolated func receiveNext() {
+        receiveMessage { [weak self] content, context, _, error in
+            let receivedAt = PresentationInstant.now
             guard let self else { return }
 
             if let error {
@@ -778,11 +786,11 @@ actor ConformanceWebSocketTransport: SendspinTransport {
                 switch metadata.opcode {
                 case .text:
                     if let data = content, let text = String(data: data, encoding: .utf8) {
-                        frameContinuation.yield(.text(text))
+                        frameContinuation.yield(.text(text, receivedAt: receivedAt))
                     }
                 case .binary:
                     if let data = content {
-                        frameContinuation.yield(.binary(data))
+                        frameContinuation.yield(.binary(data, receivedAt: receivedAt))
                     }
                 case .close:
                     // Note the close but keep receiving — frames may sit buffered behind
@@ -793,7 +801,7 @@ actor ConformanceWebSocketTransport: SendspinTransport {
                 }
             }
 
-            receiveNext(on: connection)
+            receiveNext()
         }
     }
 
@@ -1100,7 +1108,6 @@ struct ConformanceSendspinKitClient {
                     await collector.recordPeerHello(info)
 
                 case let .outputFormatStatusChanged(status):
-                    guard options.isFormatPreferenceScenario else { continue }
                     let format: AudioFormatSpec
                     switch status.state {
                     case let .activeNative(value), let .activeFallback(value): format = value
@@ -1109,7 +1116,7 @@ struct ConformanceSendspinKitClient {
                     guard observedFormat != format else { continue }
                     observedFormat = format
                     await collector.recordStreamFormat(format, codecHeader: await client.currentCodecHeader)
-                    if !preferenceSent {
+                    if options.isFormatPreferenceScenario, !preferenceSent {
                         preferenceSent = true
                         let codec: AudioCodec = options.scenarioID == "client-initiated-state-format-flac" ? .flac : .pcm
                         let requested = try AudioFormatSpec(codec: codec, channels: 1, sampleRate: 8000, bitDepth: 16)
@@ -1213,7 +1220,7 @@ struct ConformanceSendspinKitClient {
             for await artwork in await client.artwork {
                 fputs("[ADAPTER] Artwork received: channel=\(artwork.channel) bytes=\(artwork.data.count)\n", stderr)
                 await collector.recordArtwork(channel: artwork.channel, data: artwork.data)
-                if options.isArtworkScenario { return true }
+                if options.isArtworkScenario, !artwork.data.isEmpty { return true }
             }
             return false
         }

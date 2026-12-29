@@ -103,6 +103,35 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(payload["message"], f"token {REDACTED} entered")
         self.assertEqual(self.recorder.noncompliance[0].reason, f"bad {REDACTED}")
 
+    def test_digit_code_is_redacted_without_ignoring_timestamp_fields(self) -> None:
+        DYNAMIC_CODE = "864209"
+        CLIENT_TIMESTAMP_US = 12345
+
+        self.assertNotIn(DYNAMIC_CODE, str(CLIENT_TIMESTAMP_US))
+        self.recorder.add_secret(DYNAMIC_CODE)
+        self.recorder.observe_frame(json_frame({
+            "type": "client/time",
+            "payload": {
+                "client_transmitted": CLIENT_TIMESTAMP_US,
+                "server_received": f"code {DYNAMIC_CODE}",
+                "nested": [{"text": f"code {DYNAMIC_CODE}"}],
+                "long_term_psk": DYNAMIC_CODE,
+            },
+        }))
+        self.recorder.observe_frame(observed(b"\x08" + DYNAMIC_CODE.encode()))
+        payload = self.recorder.frames[-2].payload
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["client_transmitted"], CLIENT_TIMESTAMP_US)
+        self.assertEqual(payload["server_received"], f"code {REDACTED}")
+        self.assertEqual(payload["nested"], [{"text": f"code {REDACTED}"}])
+        self.assertEqual(payload["long_term_psk"], f"<redacted:{len(DYNAMIC_CODE)}>")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "protocol.log.jsonl"
+            self.recorder.write_log(path)
+            outputs = (repr(self.recorder.frames), self.verbose.getvalue(), path.read_text())
+        for output in outputs:
+            self.assertTrue(DYNAMIC_CODE not in output, "pairing code reached recorder output")
+
     def test_no_secret_reaches_any_output(self) -> None:
         self.recorder.observe_event(
             1, "client", EventKind.PAIRING_FAILED, detail=f"code {TOKEN} not bound"

@@ -106,7 +106,6 @@ METADATA_EXTRA_CLI_ARGS = (
     ("metadata_artist", "Sendspin Conformance"),
     ("metadata_album_artist", "Sendspin"),
     ("metadata_album", "Protocol Fixtures"),
-    ("metadata_artwork_url", "https://example.invalid/almost-silent.jpg"),
     ("metadata_year", "2026"),
     ("metadata_track", "1"),
     ("metadata_track_progress", "12000"),
@@ -142,7 +141,7 @@ SERVER_INITIATED_METADATA = ScenarioSpec(
     preferred_codec="none",
     required_role_families=("metadata",),
     verification_mode="metadata",
-    scenario_revision=6,
+    scenario_revision=7,
     extra_cli_args=METADATA_EXTRA_CLI_ARGS,
 )
 
@@ -253,7 +252,7 @@ CLIENT_INITIATED_METADATA = ScenarioSpec(
     preferred_codec="none",
     required_role_families=("metadata",),
     verification_mode="metadata",
-    scenario_revision=2,
+    scenario_revision=3,
     extra_cli_args=METADATA_EXTRA_CLI_ARGS,
 )
 

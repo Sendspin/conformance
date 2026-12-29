@@ -51,17 +51,17 @@ async def make_server_identity_and_store(*, server_id: str, client_id: str) -> t
     from aiosendspin.noise.trust_store import (
         InMemoryServerPairingStore,
         ServerPairingRecord,
-        TrustedUnpairedClient,
+        UnpairedApproval,
     )
 
     class ConformancePairingStore(InMemoryServerPairingStore):
-        async def trusted_unpaired(self, client_id: str) -> TrustedUnpairedClient:
+        async def unpaired_approval(self, client_id: str) -> UnpairedApproval:
             # Isolated harness sessions approve every connecting implementation before
             # initial activation, including clients with fresh device identities.
-            approval = await super().trusted_unpaired(client_id)
+            approval = await super().unpaired_approval(client_id)
             if approval is None:
-                approval = TrustedUnpairedClient(client_id=client_id)
-                await self.add_trusted_unpaired(approval)
+                approval = UnpairedApproval(client_id=client_id)
+                await self.add_unpaired_approval(approval)
             return approval
 
     identity = deterministic_identity(f"server:{server_id}")

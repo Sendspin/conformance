@@ -214,7 +214,7 @@ async def _run(args: argparse.Namespace) -> int:
     _add_repo_to_syspath("aiosendspin")
 
     from aiosendspin.client import ClientListener, SendspinClient
-    from aiosendspin.models.artwork import ArtworkChannel
+    from aiosendspin.models.artwork import ArtworkChannel, ArtworkStatePayload
     from aiosendspin.models.player import ClientHelloPlayerSupport
     from aiosendspin.models.types import (
         MediaCommand,
@@ -389,7 +389,7 @@ async def _run(args: argparse.Namespace) -> int:
         artwork_state["received_sha256"] = artwork_hasher.copy().hexdigest()
 
     scenario_roles: list[Any]
-    artwork_channels: list[Any] | None = None
+    requested_artwork_state: Any | None = None
     player_support: Any | None = None
     state_supported_commands: list[Any] | None = None
 
@@ -424,14 +424,16 @@ async def _run(args: argparse.Namespace) -> int:
         scenario_roles = [Roles.CONTROLLER]
     elif args.scenario_id in {"client-initiated-artwork", "server-initiated-artwork"}:
         scenario_roles = [Roles.ARTWORK]
-        artwork_channels = [
-            ArtworkChannel(
-                source=ArtworkSource.ALBUM,
-                format=PictureFormat(args.artwork_format.lower()),
-                width=args.artwork_width,
-                height=args.artwork_height,
-            )
-        ]
+        requested_artwork_state = ArtworkStatePayload(
+            channels=[
+                ArtworkChannel(
+                    source=ArtworkSource.ALBUM,
+                    format=PictureFormat(args.artwork_format.lower()),
+                    width=args.artwork_width,
+                    height=args.artwork_height,
+                )
+            ]
+        )
     else:
         write_json(ready_path, {"status": "error"})
         write_json(
@@ -456,7 +458,7 @@ async def _run(args: argparse.Namespace) -> int:
         roles=scenario_roles,
         pairing_store=pairing_store,
         player_support=player_support,
-        artwork_channels=artwork_channels,
+        artwork_state=requested_artwork_state,
         state_supported_commands=state_supported_commands,
     )
     # Lets a server that holds no record for this client activate it unpaired.

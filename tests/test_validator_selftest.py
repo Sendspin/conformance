@@ -25,6 +25,10 @@ from unittest import mock
 
 from aiohttp import ClientError, ClientSession, WSMsgType
 
+from validator_selftest_runner import timestamps
+
+from conformance._vendor.aiosendspin import clock
+
 from conformance._vendor.aiosendspin.client import ClientListener, PairingSupport, SendspinClient
 from conformance._vendor.aiosendspin.client.connection import SendspinConnection
 from conformance._vendor.aiosendspin.models.player import (
@@ -255,6 +259,9 @@ class ValidatorSelfTest(unittest.IsolatedAsyncioTestCase):
         )
         attempt_timeout.start()
         self.addCleanup(attempt_timeout.stop)
+        protocol_clock = mock.patch.object(clock, "_raw_now_us", side_effect=timestamps())
+        protocol_clock.start()
+        self.addCleanup(protocol_clock.stop)
         self.screen = Screen()
         self.client = await known_good_client(self.identity, self.pairing_psk, self.screen)
         self.addAsyncCleanup(self._disconnect)
@@ -267,6 +274,26 @@ class ValidatorSelfTest(unittest.IsolatedAsyncioTestCase):
         self.client = await known_good_client(
             self.identity, self.pairing_psk, self.screen, static=True
         )
+
+    async def test_installed_executable_help(self) -> None:
+        async with asyncio.timeout(15):
+            process = await asyncio.create_subprocess_exec(
+                str(VALIDATOR),
+                "--help",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                output, _ = await process.communicate()
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+        self.assertEqual(process.returncode, 0)
+        text = output.decode()
+        self.assertIn("usage: sendspin-validate", text)
+        for option in ("--connect URL", "--suite NAMES", "--output-dir OUTPUT_DIR"):
+            self.assertIn(option, text)
 
     async def test_server_initiated(self) -> None:
         url = await self._listen()
@@ -444,6 +471,8 @@ class ValidatorSelfTest(unittest.IsolatedAsyncioTestCase):
     async def _start_validator(self, *args: str) -> asyncio.subprocess.Process:
         env = {**os.environ, "HOME": str(self.workdir), "XDG_DATA_HOME": str(self.workdir)}
         return await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(Path(__file__).with_name("validator_selftest_runner.py")),
             str(VALIDATOR),
             "--auto-answer",
             "--timeout",

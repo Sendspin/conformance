@@ -233,10 +233,10 @@ class AdvertisedControllerStateTests(unittest.TestCase):
     def test_a_metadata_only_state_is_ignored(self) -> None:
         """The repeat/shuffle back-compat mirror emits one of these alongside ours."""
         from aiosendspin.models.core import ServerStateMessage, ServerStatePayload
-        from aiosendspin.models.metadata import SessionUpdateMetadata
+        from aiosendspin.models.metadata import MetadataStatePayload
 
         message = ServerStateMessage(
-            ServerStatePayload(metadata=SessionUpdateMetadata(timestamp=1, title="Something"))
+            ServerStatePayload(metadata=MetadataStatePayload(timestamp=1, title="Something"))
         )
         self.assertIsNone(_controller_state_from_message(message))
 

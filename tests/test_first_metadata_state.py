@@ -21,7 +21,6 @@ SNAPSHOT: dict[str, Any] = {
     "artist": "Sendspin Conformance",
     "album_artist": "Sendspin",
     "album": "Protocol Fixtures",
-    "artwork_url": "https://example.invalid/almost-silent.jpg",
     "year": 2026,
     "track": 1,
     "progress": {
@@ -271,6 +270,39 @@ class MetadataScenarioVerificationTests(unittest.TestCase):
         client_summary = _client_summary(first_object_state=_observed(None))
         client_summary["metadata"]["received"] = {**SNAPSHOT, "title": "Something Else"}
         matches, reason = self._compare(client_summary)
+        self.assertFalse(matches)
+        self.assertIn("Metadata mismatch", reason)
+
+    def test_a_field_the_spec_removed_is_left_out_of_the_comparison(self) -> None:
+        # The spec dropped `artwork_url` from the metadata object. A library
+        # that still models it and one that does not describe the same state,
+        # whichever side of the pair each is on.
+        with_removed_field = {**SNAPSHOT, "artwork_url": "https://example.invalid/cover.jpg"}
+        with_null_removed_field = {**SNAPSHOT, "artwork_url": None}
+
+        server_summary = _server_summary()
+        server_summary["metadata"]["expected"] = with_removed_field
+        matches, reason = self._compare(
+            _client_summary(first_object_state=_observed(SENT_STAMP_US)), server_summary
+        )
+        self.assertTrue(matches, reason)
+
+        for received in (with_removed_field, with_null_removed_field):
+            with self.subTest(received=received["artwork_url"]):
+                client_summary = _client_summary(first_object_state=_observed(SENT_STAMP_US))
+                client_summary["metadata"]["received"] = received
+                matches, reason = self._compare(client_summary)
+                self.assertTrue(matches, reason)
+
+    def test_a_removed_field_does_not_excuse_a_mismatch_in_a_defined_one(self) -> None:
+        server_summary = _server_summary()
+        server_summary["metadata"]["expected"] = {
+            **SNAPSHOT,
+            "artwork_url": "https://example.invalid/cover.jpg",
+        }
+        client_summary = _client_summary(first_object_state=_observed(SENT_STAMP_US))
+        client_summary["metadata"]["received"] = {**SNAPSHOT, "album": "Something Else"}
+        matches, reason = self._compare(client_summary, server_summary)
         self.assertFalse(matches)
         self.assertIn("Metadata mismatch", reason)
 
