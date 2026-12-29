@@ -233,6 +233,13 @@ The sendspin-server-cpp server adapter takes `bound_us` from the stamp of the
 library's first write-completion trace entry after that state, which is
 `now_us()` as the write was handed to the kernel.
 
+The matrix also compares the server's `metadata.expected` snapshot with the
+client's `metadata.received` snapshot, field for field. The spec no longer
+defines `artwork_url` in the metadata object, so the harness does not ask a
+server to send it and leaves it out of both snapshots before comparing. An
+adapter whose library still models the field may keep reporting it, and one
+whose library has dropped it reports nothing for it.
+
 ## Protocol evidence contract
 
 Protocol scenarios are authoritative conformance tests, not audio-rendering tests. For

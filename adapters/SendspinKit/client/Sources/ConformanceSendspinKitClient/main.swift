@@ -36,7 +36,6 @@ struct CliOptions {
     let metadataArtist: String?
     let metadataAlbumArtist: String?
     let metadataAlbum: String?
-    let metadataArtworkURL: String?
     let metadataYear: String?
     let metadataTrack: String?
     let metadataRepeat: String?
@@ -102,7 +101,6 @@ struct CliOptions {
             metadataArtist: values["metadata-artist"],
             metadataAlbumArtist: values["metadata-album-artist"],
             metadataAlbum: values["metadata-album"],
-            metadataArtworkURL: values["metadata-artwork-url"],
             metadataYear: values["metadata-year"],
             metadataTrack: values["metadata-track"],
             metadataRepeat: values["metadata-repeat"],
@@ -320,7 +318,7 @@ func registerEndpoint(registryPath: String, name: String, url: String) throws {
 /// field (e.g. title) is always present.
 func metadataHasContent(_ m: TrackMetadata) -> Bool {
     m.title != nil || m.artist != nil || m.albumArtist != nil || m.album != nil
-        || m.artworkURL != nil || m.year != nil || m.track != nil || m.progress != nil
+        || m.year != nil || m.track != nil || m.progress != nil
 }
 
 // MARK: - Collected state
@@ -586,7 +584,6 @@ actor ConformanceCollector {
                 if let v = m.artist { received["artist"] = v }
                 if let v = m.albumArtist { received["album_artist"] = v }
                 if let v = m.album { received["album"] = v }
-                if let v = m.artworkURL { received["artwork_url"] = v }
                 if let v = m.year { received["year"] = v }
                 if let v = m.track { received["track"] = v }
                 if let p = m.progress {

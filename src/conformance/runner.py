@@ -928,6 +928,23 @@ def _first_metadata_state_verdict(
     return True, None
 
 
+# Fields the spec has removed from the metadata object. A library that still
+# models one reports it and a library that has dropped it cannot, so neither
+# side's snapshot is compared on them.
+_REMOVED_METADATA_FIELDS = frozenset({"artwork_url"})
+
+
+def _spec_defined_metadata(snapshot: Any) -> Any:
+    """Return a metadata snapshot without the fields the spec no longer defines."""
+    if not isinstance(snapshot, dict):
+        return snapshot
+    return {
+        field: value
+        for field, value in snapshot.items()
+        if field not in _REMOVED_METADATA_FIELDS
+    }
+
+
 def _compare_metadata_summaries(
     server_summary: dict[str, Any],
     client_summary: dict[str, Any],
@@ -937,8 +954,8 @@ def _compare_metadata_summaries(
     if client_summary.get("status") != "ok":
         return False, f"Client summary status is {client_summary.get('status')!r}"
 
-    expected = server_summary.get("metadata", {}).get("expected")
-    received = client_summary.get("metadata", {}).get("received")
+    expected = _spec_defined_metadata(server_summary.get("metadata", {}).get("expected"))
+    received = _spec_defined_metadata(client_summary.get("metadata", {}).get("received"))
     update_count = int(client_summary.get("metadata", {}).get("update_count") or 0)
     if update_count <= 0:
         return False, "Client summary shows zero metadata updates"
