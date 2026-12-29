@@ -13,10 +13,10 @@ class ConformanceTrustTests(unittest.IsolatedAsyncioTestCase):
     async def test_fresh_wire_identities_are_approved_before_activation(self):
         _, store = await make_server_identity_and_store(server_id="server", client_id="label")
         for client_id in ("fresh-device-one", "fresh-device-two"):
-            approval = await store.trusted_unpaired(client_id)
+            approval = await store.unpaired_approval(client_id)
             self.assertEqual(approval.client_id, client_id)
-            self.assertEqual(await store.trusted_unpaired(client_id), approval)
-        self.assertEqual(len(await store.list_trusted_unpaired()), 2)
+            self.assertEqual(await store.unpaired_approval(client_id), approval)
+        self.assertEqual(len(await store.list_unpaired_approvals()), 2)
 
     async def test_prepaired_client_record_is_preserved(self):
         from aiosendspin.noise.keys import psk_id_for

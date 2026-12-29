@@ -99,8 +99,6 @@ async def _wait_for_target_client(
     registry_path: Path,
     timeout_s: float,
 ) -> tuple[Any, str]:
-    from aiosendspin.models.types import ConnectionReason
-
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     fallback_attempted = False
@@ -116,7 +114,7 @@ async def _wait_for_target_client(
                 fallback_attempted = True
                 await server.connect_to_client_and_wait(
                     registry_url,
-                    connection_reason=ConnectionReason.PLAYBACK,
+                    for_playback=True,
                 )
                 continue
 
