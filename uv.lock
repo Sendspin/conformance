@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 
 [[package]]
@@ -155,7 +155,7 @@ wheels = [
 
 [[package]]
 name = "aiosendspin"
-version = "10.0.2"
+version = "14.0.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -163,12 +163,11 @@ dependencies = [
     { name = "cryptography" },
     { name = "mashumaro" },
     { name = "noiseprotocol" },
-    { name = "orjson" },
     { name = "zeroconf" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/87/a9/0021aca30f256a62f453bf3d96b381695260e629d33301131632fbbb2db8/aiosendspin-10.0.2.tar.gz", hash = "sha256:9844dae192482628127c6e2240315c85cfbf41c176fd8b5a0f72e52fb8c5d556", size = 344925, upload-time = "2026-10-13T14:23:31.222Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/08/bf/67bd8c6b25ece69b9c0134a446d77dce8218c260a7a00427f9a4e538779c/aiosendspin-14.0.2.tar.gz", hash = "sha256:c80d61750fa191d7de1bdcd3c51301d0a0b53690d4cbd91833b8be219d1c78af", size = 380149, upload-time = "2026-12-26T23:37:49.462Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/27/93/f89c9cd91c1d093d51bfbd777ca6710095f1f5fbe010d6769dbae44cede2/aiosendspin-10.0.2-py3-none-any.whl", hash = "sha256:373b8bda8986e0ceafd699b505b7947eceade4dd03e239131a29071436c29b69", size = 353358, upload-time = "2026-10-13T14:23:29.625Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/e3/e771a15eed0b3aa172c9364a55080ed80ad3bdcb79c43937cfa4f2bf005c/aiosendspin-14.0.2-py3-none-any.whl", hash = "sha256:b88ba222f68c58df40782af74f211560ade61bb6a60705031d3f84054699f989", size = 383005, upload-time = "2026-12-26T23:37:48.16Z" },
 ]
 
 [package.optional-dependencies]
