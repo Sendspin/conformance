@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import uuid
+import secrets
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from conformance._vendor.aiosendspin.models.core import (
-    GroupUpdateServerMessage,
-    GroupUpdateServerPayload,
+    GroupUpdateMessage,
+    GroupUpdatePayload,
 )
 from conformance._vendor.aiosendspin.models.types import PlaybackStateType, has_role_family
 from conformance._vendor.aiosendspin.server.events import (
@@ -24,8 +24,9 @@ from conformance._vendor.aiosendspin.server.events import (
 )
 from conformance._vendor.aiosendspin.server.roles import GroupRole, MetadataGroupRole
 from conformance._vendor.aiosendspin.server.roles.registry import create_group_roles
+from conformance._vendor.aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, truncate_utf8
 
-from .audio_transformers import TransformerPool
+from .audio_transformers import AudioTransformer, TransformerPool
 from .channels import ChannelResolver, default_channel_resolver
 from .push_stream import PushStream
 
@@ -52,7 +53,7 @@ class SendspinGroup:
     """Reference to the SendspinServer instance."""
     _event_cbs: list[Callable[[SendspinGroup, GroupEvent], None]]
     """List of event callbacks for this group."""
-    _current_state: PlaybackStateType = PlaybackStateType.STOPPED
+    _playback_state: PlaybackStateType = PlaybackStateType.STOPPED
     """Current playback state of the group."""
     _group_id: str
     """Unique identifier for this group."""
@@ -87,12 +88,13 @@ class SendspinGroup:
         assert len(self._clients) > 0, "A group must have at least one client"
         self._server = server
         self._event_cbs = []
-        self._group_id = str(uuid.uuid4())
+        self._group_id = secrets.token_urlsafe(32)
         self._group_name: str | None = None
         self._play_start_time_us: int | None = None
         self._playback_lock = asyncio.Lock()
         self._push_stream: PushStream | None = None
         self._transformer_pool = TransformerPool()
+        self._pruning = False
         self._group_roles = create_group_roles(self)
         self._channel_resolver = default_channel_resolver
 
@@ -144,8 +146,13 @@ class SendspinGroup:
         # Reclaim any disconnected clients in the group (multi-server support).
         # This reconnects to clients that may have switched to another server.
         for client in self._clients:
-            if not client.is_connected:
-                self._server.request_client_playback_connection(client.client_id)
+            if (
+                not client.is_connected
+                and self._server.request_client_playback_connection(client.client_id)
+                and client.connection is None
+                and has_role_family("player", client.negotiated_role_ids)
+            ):
+                self._push_stream.on_client_dialed(client.client_id)
 
         self._set_playback_state(PlaybackStateType.PLAYING)
         return self._push_stream
@@ -201,17 +208,17 @@ class SendspinGroup:
             for role in client.active_roles
         }
 
-    def _group_update_message(self) -> GroupUpdateServerMessage:
+    def _group_update_message(self) -> GroupUpdateMessage:
         """Build a group/update carrying this group's current state."""
-        return GroupUpdateServerMessage(
-            GroupUpdateServerPayload(
-                playback_state=self._current_state,
+        return GroupUpdateMessage(
+            GroupUpdatePayload(
+                playback_state=self._playback_state,
                 group_id=self.group_id,
-                group_name=self.group_name,
+                group_name=truncate_utf8(self.group_name, FRIENDLY_NAME_MAX_BYTES),
             )
         )
 
-    def _send_group_update(self, client: SendspinClient, message: GroupUpdateServerMessage) -> None:
+    def _send_group_update(self, client: SendspinClient, message: GroupUpdateMessage) -> None:
         """Send one group/update to a client whose first server/activate is out.
 
         The connection sends the group's current state with that activation, so anything
@@ -242,21 +249,27 @@ class SendspinGroup:
                 if role.get_audio_requirements() is not None:
                     self._push_stream.on_role_join(role)
 
+    def on_client_disconnected(self, client: SendspinClient) -> None:
+        """Let the active stream recheck a start that waits for the client's state."""
+        if client in self._clients and self._push_stream is not None:
+            self._push_stream.on_client_left(client.client_id)
+
     def _set_playback_state(self, new_state: PlaybackStateType) -> None:
         """Set playback state and notify listeners/clients when it changes."""
-        if self._current_state == new_state:
+        if self._playback_state == new_state:
             return
 
-        self._current_state = new_state
+        self._playback_state = new_state
         self._signal_event(GroupStateChangedEvent(new_state))
         self._send_group_update_to_clients()
 
-    async def stop(self) -> bool:
+    async def stop(self, *, keep_progress: bool = False) -> bool:
         """
         Stop playback for the group and clean up resources.
 
         This stops any active PushStream and marks the group playback state as
-        STOPPED. The reported playback position resets to 0 as of the stop.
+        STOPPED. The reported playback position resets to 0 as of the stop, or
+        with `keep_progress` stays where playback stopped, at speed 0.
 
         Returns:
             bool: True if an active stream was stopped,
@@ -268,7 +281,7 @@ class SendspinGroup:
 
         async with self._playback_lock:
             active = self._push_stream is not None and not self._push_stream.is_stopped
-            needs_cleanup = self._current_state != PlaybackStateType.STOPPED
+            needs_cleanup = self._playback_state != PlaybackStateType.STOPPED
 
             if not active and not needs_cleanup:
                 return False
@@ -280,7 +293,10 @@ class SendspinGroup:
 
             metadata_group_role = self.group_role("metadata")
             if isinstance(metadata_group_role, MetadataGroupRole):
-                metadata_group_role.reset_progress()
+                if keep_progress:
+                    metadata_group_role.freeze_progress()
+                else:
+                    metadata_group_role.reset_progress()
 
             # Stop the push stream if active
             if self._push_stream is not None:
@@ -304,6 +320,23 @@ class SendspinGroup:
     def transformer_pool(self) -> TransformerPool:
         """Return the transformer pool for encoder deduplication."""
         return self._transformer_pool
+
+    def prune_transformer_pool(self, keep: AudioTransformer | None = None) -> None:
+        """Drop pooled transformers that no member role uses, apart from keep."""
+        # A member refreshing its channel during the scan reports its new encoder to it.
+        if self._pruning:
+            return
+        self._pruning = True
+        try:
+            in_use = [] if keep is None else [keep]
+            for client in self.clients:
+                for role in client.active_roles:
+                    req = role.get_audio_requirements()
+                    if req is not None and req.transformer is not None:
+                        in_use.append(req.transformer)
+            self.transformer_pool.prune(in_use)
+        finally:
+            self._pruning = False
 
     def get_channel_for_player(self, player_id: str) -> UUID:
         """
@@ -371,15 +404,24 @@ class SendspinGroup:
         return self._clients[0].name if self._clients else ""
 
     def set_group_name(self, name: str | None) -> None:
-        """Name this group, publishing the change; ``None`` restores the default."""
+        """Name this group, publishing the change; ``None`` restores the default.
+
+        Clients get at most 64 bytes of the name in UTF-8.
+        """
+        if name is not None and len(name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+            logger.debug(
+                "Group name is over %d bytes in UTF-8, clients get it truncated: %s",
+                FRIENDLY_NAME_MAX_BYTES,
+                name,
+            )
         previous = self.group_name
         self._group_name = name
         self._publish_if_name_changed(previous)
 
     @property
-    def state(self) -> PlaybackStateType:
+    def playback_state(self) -> PlaybackStateType:
         """Current playback state of the group."""
-        return self._current_state
+        return self._playback_state
 
     async def remove_client(self, client: SendspinClient) -> None:
         """
@@ -405,11 +447,14 @@ class SendspinGroup:
             self._clients = []
         else:
             self._clients.remove(client)
+            if self._push_stream is not None:
+                self._push_stream.on_client_left(client.client_id)
             # End the stream for the removed client via role hooks
             for role in client.active_roles:
                 role.on_stream_end()
                 if self._push_stream is not None and not self._push_stream.is_stopped:
                     self._push_stream.on_role_leave(role)
+            self.prune_transformer_pool()
         if not self._clients:
             self._finalize_empty_group()
         else:
@@ -434,7 +479,7 @@ class SendspinGroup:
         STOPPED group has nothing buffered, so no stream/end is sent (sending one
         would tear a client down right before it rejoins another group's stream).
         """
-        was_playing = self._current_state != PlaybackStateType.STOPPED
+        was_playing = self._playback_state != PlaybackStateType.STOPPED
         had_active_stream = self.has_active_stream
         await self.stop()
         if was_playing and not had_active_stream:

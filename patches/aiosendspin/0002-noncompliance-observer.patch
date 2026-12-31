@@ -1,4 +1,4 @@
-From f4d8b1e520e635f9ea94e45c1f9c0067eb4107c8 Mon Sep 17 00:00:00 2001
+From 99395f5aa8650d5c690799371aed2b01178084a4 Mon Sep 17 00:00:00 2001
 From: Chris Uthe <chris.uthe@openhomefoundation.org>
 Date: Wed, 14 Oct 2026 13:58:51 -0500
 Subject: [PATCH] Add an optional non-compliance observer to the server
@@ -16,46 +16,52 @@ the frames that led to it. A lenient server reports every occurrence, though
 it logs each reason once. Without an observer nothing changes. An observer
 that raises is logged and never affects the connection.
 ---
- aiosendspin/server/__init__.py                |   4 +-
+ aiosendspin/server/__init__.py                |  10 +-
  aiosendspin/server/client.py                  |   6 +
  aiosendspin/server/connection.py              |  40 ++++-
- aiosendspin/server/server.py                  |  35 +++-
+ aiosendspin/server/server.py                  |  33 +++-
  .../test_noncompliance_observer.py            | 169 ++++++++++++++++++
- tests/server/test_management_issuer.py        |   6 +-
+ tests/server/test_client_rename.py            |   6 +
  tests/server/test_multi_server.py             |   8 +
  tests/server/test_player_client_format.py     |   1 +
  tests/server/test_stream_request_format.py    |   1 +
- 9 files changed, 264 insertions(+), 6 deletions(-)
+ 9 files changed, 270 insertions(+), 4 deletions(-)
  create mode 100644 tests/integration/test_noncompliance_observer.py
 
 diff --git a/aiosendspin/server/__init__.py b/aiosendspin/server/__init__.py
-index bc91c2b..ba832f3 100644
+index 6281929..24065f6 100644
 --- a/aiosendspin/server/__init__.py
 +++ b/aiosendspin/server/__init__.py
-@@ -32,7 +32,9 @@ __all__ = [
-     "GroupRoleEvent",
+@@ -38,7 +38,9 @@ __all__ = [
      "GroupStateChangedEvent",
      "MinBufferChangedEvent",
+     "MultichannelGroupChangedEvent",
 +    "NoncomplianceObserver",
      "ObservedFrame",
 +    "ObservedNoncompliance",
      "OutputDelayChangedEvent",
      "RequiredLeadTimeChangedEvent",
      "SendspinClient",
-@@ -52,7 +54,7 @@ from aiosendspin.noise.wire import FrameDirection, FramePhase
+@@ -59,7 +61,13 @@ from aiosendspin.noise.wire import FrameDirection, FramePhase
  
  from .audio import AudioFormat
  from .client import ConnectionSecurity, DisconnectBehaviour, SendspinClient
--from .connection import FrameObserver, ObservedFrame
-+from .connection import FrameObserver, NoncomplianceObserver, ObservedFrame, ObservedNoncompliance
+-from .connection import WITHHOLD_ROLES_QUERY_PARAM, FrameObserver, ObservedFrame
++from .connection import (
++    WITHHOLD_ROLES_QUERY_PARAM,
++    FrameObserver,
++    NoncomplianceObserver,
++    ObservedFrame,
++    ObservedNoncompliance,
++)
  from .events import (
+     ClientAvailabilityChangedEvent,
      ClientEvent,
-     ClientGroupChangedEvent,
 diff --git a/aiosendspin/server/client.py b/aiosendspin/server/client.py
-index 7881bd4..30eb0af 100644
+index 778d503..fced238 100644
 --- a/aiosendspin/server/client.py
 +++ b/aiosendspin/server/client.py
-@@ -147,6 +147,12 @@ class SendspinClient:
+@@ -183,6 +183,12 @@ class SendspinClient:
  
      def flag_noncompliance(self, reason: str) -> None:
          """Log a tolerated spec violation once, or reject it when the server is strict."""
@@ -69,10 +75,10 @@ index 7881bd4..30eb0af 100644
          if not self._server.allow_noncompliant_clients:
              self._logger.error("rejecting %s: %s", subject, reason)
 diff --git a/aiosendspin/server/connection.py b/aiosendspin/server/connection.py
-index d3ceff3..f90bc91 100644
+index d4d23dd..cb0ec42 100644
 --- a/aiosendspin/server/connection.py
 +++ b/aiosendspin/server/connection.py
-@@ -232,6 +232,29 @@ class ObservedFrame:
+@@ -222,6 +222,29 @@ class ObservedFrame:
  FrameObserver = Callable[[ObservedFrame], None]
  
  
@@ -102,7 +108,7 @@ index d3ceff3..f90bc91 100644
  logger = logging.getLogger(__name__)
  
  MAX_PENDING_MSG = 4096  # Default queue cap (per role queues, and global control queues)
-@@ -405,7 +428,7 @@ class SendspinConnection:
+@@ -434,7 +457,7 @@ class SendspinConnection:
          # DEPRECATED(spec-pr-247): remove in aiosendspin <version>
          self._sent_psk_pair_init = False
          self._connection_done = asyncio.Event()
@@ -111,7 +117,7 @@ index d3ceff3..f90bc91 100644
          self._connection_number: int | None = None
          self._frame_observer_failed = False
          self._transport: Transport | None = None
-@@ -1230,8 +1253,13 @@ class SendspinConnection:
+@@ -1319,8 +1342,13 @@ class SendspinConnection:
          ``HandshakeAbortedError``.
          """
          frame_tap = None
@@ -126,7 +132,7 @@ index d3ceff3..f90bc91 100644
              frame_tap = self._observe_frame
          first_text = await receive_client_init_frame(raw, frame_tap=frame_tap)
          if _peek_message_type(first_text) == "client/hello" and self._pairing_attempt is None:
-@@ -1456,6 +1484,9 @@ class SendspinConnection:
+@@ -1560,6 +1588,9 @@ class SendspinConnection:
          if self._client is not None:
              self._client.flag_noncompliance(reason)
              return
@@ -136,7 +142,7 @@ index d3ceff3..f90bc91 100644
          subject = noncompliance_subject(self._hello_description)
          if not self._server.allow_noncompliant_clients:
              self._logger.error("rejecting %s: %s", subject, reason)
-@@ -1764,6 +1795,11 @@ class SendspinConnection:
+@@ -1878,6 +1909,11 @@ class SendspinConnection:
              return False
          return True
  
@@ -149,11 +155,11 @@ index d3ceff3..f90bc91 100644
      def _playback_capable(self) -> bool:
          """Whether this connection may ever carry playback."""
 diff --git a/aiosendspin/server/server.py b/aiosendspin/server/server.py
-index 2dca034..f633b01 100644
+index 54a8f25..04d2ad5 100644
 --- a/aiosendspin/server/server.py
 +++ b/aiosendspin/server/server.py
-@@ -44,7 +44,12 @@ from aiosendspin.noise.trust_store import ServerPairingStore, TrustedUnpairedCli
- from aiosendspin.util import create_task, get_local_ip, warn_deprecated
+@@ -50,7 +50,12 @@ from aiosendspin.noise.trust_store import ServerPairingStore, UnpairedApproval
+ from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, create_task, get_local_ip, truncate_utf8
  
  from .client import SendspinClient
 -from .connection import FrameObserver, SendspinConnection
@@ -164,26 +170,17 @@ index 2dca034..f633b01 100644
 +    SendspinConnection,
 +)
  from .group import SendspinGroup
- from .roles.visualizer.v1 import warn_pitch_deprecated
  
-@@ -190,7 +195,7 @@ class SendspinServer:
-     _pending_connections: set[SendspinConnection]
-     """Incoming connections that have not finished their handshake/message loop yet."""
- 
--    def __init__(  # noqa: PLR0915
-+    def __init__(  # noqa: PLR0913, PLR0915
-         self,
-         loop: asyncio.AbstractEventLoop,
-         identity: Identity,
-@@ -203,6 +208,7 @@ class SendspinServer:
-         languages: Sequence[str] | None = None,
-         clock: Clock | None = None,
+ logger = logging.getLogger(__name__)
+@@ -256,6 +261,7 @@ class SendspinServer:
+         player_max_buffer_duration_ms: int = 30_000,
+         artwork_max_side_px: int = 4096,
          frame_observer: FrameObserver | None = None,
 +        noncompliance_observer: NoncomplianceObserver | None = None,
      ) -> None:
          """Initialize a Sendspin server instance.
  
-@@ -229,6 +235,11 @@ class SendspinServer:
+@@ -287,6 +293,11 @@ class SendspinServer:
                  synchronously on the connection's I/O path, so it must be cheap and must
                  not block. An exception it raises is logged and does not affect the
                  connection.
@@ -195,7 +192,7 @@ index 2dca034..f633b01 100644
  
          Raises:
              TypeError: If ``languages`` is a single string rather than a sequence of tags.
-@@ -259,6 +270,7 @@ class SendspinServer:
+@@ -336,6 +347,7 @@ class SendspinServer:
              )
          self._clock: Clock = clock or RawMonotonicClock()
          self._frame_observer = frame_observer
@@ -203,7 +200,7 @@ index 2dca034..f633b01 100644
          self._connection_numbers = itertools.count(1)
  
          self._clients: dict[str, SendspinClient] = {}
-@@ -513,6 +525,25 @@ class SendspinServer:
+@@ -648,6 +660,25 @@ class SendspinServer:
  
          return _remove
  
@@ -404,28 +401,35 @@ index 0000000..b8c4f49
 +
 +    assert "Error in non-compliance observer" in caplog.messages
 +    await server.close()
-diff --git a/tests/server/test_management_issuer.py b/tests/server/test_management_issuer.py
-index 703d04b..f7b6241 100644
---- a/tests/server/test_management_issuer.py
-+++ b/tests/server/test_management_issuer.py
-@@ -36,7 +36,11 @@ def _bare_connection() -> SendspinConnection:
-     conn._management_waiter = None  # noqa: SLF001
-     conn._client = None  # noqa: SLF001
-     conn._hello_description = ""  # noqa: SLF001
--    conn._server = SimpleNamespace(allow_noncompliant_clients=True)  # type: ignore[assignment]  # noqa: SLF001
-+    conn._connection_number = None  # noqa: SLF001
-+    conn._client_id = None  # noqa: SLF001
-+    conn._server = SimpleNamespace(  # type: ignore[assignment]  # noqa: SLF001
-+        allow_noncompliant_clients=True, _observe_noncompliance=lambda *_: None
-+    )
-     conn._legacy_hello = True  # noqa: SLF001
-     return conn
+diff --git a/tests/server/test_client_rename.py b/tests/server/test_client_rename.py
+index c6f1d98..d1b94ed 100644
+--- a/tests/server/test_client_rename.py
++++ b/tests/server/test_client_rename.py
+@@ -52,6 +52,11 @@ class _DummyServer:
+     def _signal_client_disconnected(self, client_id: str, goodbye_reason: object) -> None:
+         pass
  
++    def _observe_noncompliance(
++        self, connection: int | None, client_id: str | None, reason: str
++    ) -> None:
++        pass
++
+     @property
+     def connected_clients(self) -> list[SendspinClient]:
+         return [c for c in self._clients.values() if c.is_connected]
+@@ -59,6 +64,7 @@ class _DummyServer:
+ 
+ class _RecordingConnection:
+     receives_group_updates = True
++    connection_number = None
+ 
+     def __init__(self) -> None:
+         self.messages: list[object] = []
 diff --git a/tests/server/test_multi_server.py b/tests/server/test_multi_server.py
-index 3b8ecac..91212c3 100644
+index d07741a..b8d3a8b 100644
 --- a/tests/server/test_multi_server.py
 +++ b/tests/server/test_multi_server.py
-@@ -103,6 +103,14 @@ class _MockServer:
+@@ -110,6 +110,14 @@ class _MockServer:
      def on_client_first_connect(self, client_id: str) -> None:  # noqa: ARG002
          return
  
@@ -437,33 +441,33 @@ index 3b8ecac..91212c3 100644
 +    ) -> None:
 +        return
 +
-     def get_connection_reason(self, url: str) -> ConnectionReason:
-         return self._connection_reasons.get(url, ConnectionReason.DISCOVERY)
+     _pop_playback_dial = SendspinServer._pop_playback_dial  # noqa: SLF001
  
+     def register_client_url(self, client_id: str, url: str) -> None:
 diff --git a/tests/server/test_player_client_format.py b/tests/server/test_player_client_format.py
-index 6a2c86a..fa39ba0 100644
+index 867e206..bab9242 100644
 --- a/tests/server/test_player_client_format.py
 +++ b/tests/server/test_player_client_format.py
-@@ -36,6 +36,7 @@ OPUS_48K_24 = SupportedAudioFormat(
- 
+@@ -39,6 +39,7 @@ OPUS_48K_24 = SupportedAudioFormat(
  class _FakeConnection:
      receives_group_updates = True
+     _declares_playback = True
 +    connection_number = None
  
      def __init__(self) -> None:
          self.sent: list[object] = []
 diff --git a/tests/server/test_stream_request_format.py b/tests/server/test_stream_request_format.py
-index 5bcbea5..118eae4 100644
+index 51cfcdc..87c86df 100644
 --- a/tests/server/test_stream_request_format.py
 +++ b/tests/server/test_stream_request_format.py
-@@ -28,6 +28,7 @@ from aiosendspin.server.roles.player.v1 import PlayerV1Role
- 
+@@ -29,6 +29,7 @@ from aiosendspin.server.roles.player.v1 import PlayerV1Role
  class _FakeConnection:
      receives_group_updates = True
+     _declares_playback = True
 +    connection_number = None
  
      def __init__(self) -> None:
          self.sent: list[object] = []
 -- 
-2.55.0
+2.34.1
 

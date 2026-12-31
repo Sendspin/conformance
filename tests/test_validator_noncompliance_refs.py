@@ -9,7 +9,7 @@ from conformance.validator.noncompliance_refs import _REFS, UnmappedReasonError,
 
 VENDORED = Path(__file__).resolve().parents[1] / "src" / "conformance" / "_vendor" / "aiosendspin"
 _REPORTERS = {"flag_noncompliance", "_flag_noncompliance", "on_noncompliance"}
-COMPOSED_REASON_SITES = 36
+COMPOSED_REASON_SITES = 40
 
 
 def reasons() -> tuple[dict[str, str], list[str]]:
@@ -66,7 +66,7 @@ class NoncomplianceRefsTests(unittest.TestCase):
         )
 
     def test_rules_rc1_does_not_make_have_no_reference(self) -> None:
-        self.assertIsNone(spec_ref_for("sent an unsolicited management/result"))
+        self.assertIsNone(spec_ref_for("sent a stream/request-format without a role object"))
 
     def test_unknown_reason_raises(self) -> None:
         with self.assertRaises(UnmappedReasonError):

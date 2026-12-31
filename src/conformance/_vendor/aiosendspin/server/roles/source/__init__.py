@@ -5,6 +5,7 @@ from __future__ import annotations
 from conformance._vendor.aiosendspin.server.roles.registry import register_role
 
 from .events import (
+    SourceNameChangedEvent,
     SourceSignalChangedEvent,
     SourceStreamEndedEvent,
     SourceStreamStartedEvent,
@@ -12,7 +13,7 @@ from .events import (
 from .stream import SourceStream
 from .v1 import SourceV1Role
 
-# Source capture requires a paired connection.
+# Source capture requires a paired connection or explicit unpaired approval.
 register_role(
     "source@v1",
     lambda client: SourceV1Role(client=client),
@@ -20,6 +21,7 @@ register_role(
 )
 
 __all__ = [
+    "SourceNameChangedEvent",
     "SourceSignalChangedEvent",
     "SourceStream",
     "SourceStreamEndedEvent",

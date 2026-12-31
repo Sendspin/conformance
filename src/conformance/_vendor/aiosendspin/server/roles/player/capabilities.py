@@ -14,24 +14,25 @@ from conformance._vendor.aiosendspin.server.roles.player.audio_transformers impo
 PCM_BIT_DEPTHS: frozenset[int] = frozenset({16, 24, 32})
 FLAC_BIT_DEPTHS: frozenset[int] = FlacEncoder.VALID_BIT_DEPTHS
 FLAC_MAX_CHANNELS = 8
+MAX_SAMPLE_RATE = 384_000
 # DEPRECATED: unused since opus ignores bit_depth, remove in aiosendspin <version>
 OPUS_BIT_DEPTHS: frozenset[int] = frozenset({16})
 
-# Channel counts the resample graph can produce.
-VALID_CHANNELS: frozenset[int] = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 10})
+# Channel counts player@v1 allows.
+VALID_CHANNELS: frozenset[int] = frozenset({1, 2, 3, 4, 5, 6, 7, 8})
 
 
 def can_encode_format(fmt: SupportedAudioFormat) -> bool:
     """Check if the server can encode this format.
 
     Validates against server encoding constraints:
-    - PCM bit depth: 16, 24, or 32; channels: 1-8 or 10
+    - PCM bit depth: 16, 24, or 32; channels: 1-8
     - FLAC bit depth: 16 or 24; channels: 1-8; also requires PyAV with
       FFmpeg's FLAC encoder
     - Opus channels: 1 or 2 only, as multichannel not yet implemented;
       also requires PyAV built with libopus
     - Opus: sample rate must be one of 8k, 12k, 16k, 24k, 48k
-    - FLAC/PCM: any sample rate
+    - FLAC/PCM: sample rate up to 384 kHz
 
     Args:
         fmt: The format to validate.
@@ -39,7 +40,7 @@ def can_encode_format(fmt: SupportedAudioFormat) -> bool:
     Returns:
         True if the server can encode this format.
     """
-    if fmt.sample_rate <= 0:
+    if not 0 < fmt.sample_rate <= MAX_SAMPLE_RATE:
         return False
     if fmt.channels not in VALID_CHANNELS:
         return False

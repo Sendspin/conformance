@@ -374,7 +374,10 @@ class SessionTests(unittest.TestCase):
         self.assertIs(strict.verdict, Verdict.PASS)
 
     def test_rejection_rc1_does_not_make_is_a_tool_error(self) -> None:
-        for reason in ("sent an unsolicited management/result", "a reason nobody mapped"):
+        for reason in (
+            "sent a stream/request-format without a role object",
+            "a reason nobody mapped",
+        ):
             with self.subTest(reason=reason):
                 findings = judge_session(self.frames(), [rejection(reason)], [], connection=1)
                 [strict] = [f for f in findings if f.id == checks.STRICT_CHECK_ID]
