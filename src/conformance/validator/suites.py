@@ -24,7 +24,6 @@ from conformance._vendor.aiosendspin.models.core import (
 )
 from conformance._vendor.aiosendspin.models.types import (
     Activity,
-    ConnectionReason,
     GoodbyeReason,
     PairingCodeFormat,
     PairMethod,
@@ -307,7 +306,7 @@ class Link:
                 if self._url is not None and not self.connections_since(watermark):
                     await self._server.connect_to_client_and_wait(
                         self._url,
-                        connection_reason=ConnectionReason.PLAYBACK,
+                        for_playback=True,
                         retry_initial_connection=True,
                     )
                 await self._recorder.wait_until(lambda: self._settled(watermark))

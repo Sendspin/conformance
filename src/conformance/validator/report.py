@@ -16,7 +16,7 @@ from typing import Any
 from .findings import Finding, Verdict
 from .recorder import RecordedFrame
 
-SPEC_TAG = "1.0.0-rc1"
+SPEC_TAG = "1.0.0-rc2"
 REPORT_JSON = "report.json"
 REPORT_HTML = "report.html"
 PROTOCOL_LOG = "protocol.log.jsonl"

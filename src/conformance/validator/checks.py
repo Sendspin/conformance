@@ -2,7 +2,7 @@
 Machine checks over the frames of one recorded connection.
 
 Each check is a pure function of a `ConnectionRecord` that returns its findings.
-References are to the Sendspin spec at tag `1.0.0-rc1`; `M:` lines are
+References are to the Sendspin spec at tag `1.0.0-rc2`; `M:` lines are
 `messaging.md`. A check whose evidence never arrived, because the connection ended
 at an earlier failure, is N/A rather than FAIL or PASS.
 """
@@ -21,23 +21,23 @@ from .recorder import EventKind, RecordedEvent, RecordedFrame, RecordedNoncompli
 
 SPEC_REFS = {
     "CORE-INIT-001": "messaging.md:5, messaging.md:16",
-    "CORE-INIT-002": "messaging.md:145",
-    "CORE-INIT-003": "messaging.md:146",
-    "CORE-INIT-004": "messaging.md:147, connection.md:78-81",
-    "CORE-INIT-005": "messaging.md:28, messaging.md:141-147",
-    "CORE-NOISE-001": "messaging.md:171",
+    "CORE-INIT-002": "messaging.md:221",
+    "CORE-INIT-003": "messaging.md:222",
+    "CORE-INIT-004": "messaging.md:223, connection.md:85-88",
+    "CORE-INIT-005": "messaging.md:28, messaging.md:217-223",
+    "CORE-NOISE-001": "messaging.md:247",
     "CORE-ORDER-001": "messaging.md:14",
-    "CORE-HELLO-001": "messaging.md:11, messaging.md:198",
-    "CORE-HELLO-002": "messaging.md:216-218, messaging.md:225",
-    "CORE-HELLO-003": "template.md:124, template.md:146",
-    "CORE-HELLO-004": "messaging.md:219, pairing.md:305-319",
-    "CORE-HELLO-005": "messaging.md:220-221",
-    "CORE-HELLO-006": "messaging.md:28, messaging.md:202-223",
-    "CORE-HELLO-007": "connection.md:19",
-    "CORE-STATE-001": "messaging.md:297-299",
-    "CORE-STATE-002": "messaging.md:301-303",
-    "CORE-STATE-003": "messaging.md:306-309, template.md:134",
-    "CORE-TIME-001": "messaging.md:281",
+    "CORE-HELLO-001": "messaging.md:11, messaging.md:274",
+    "CORE-HELLO-002": "messaging.md:292-293, messaging.md:300",
+    "CORE-HELLO-003": "template.md:129, template.md:151",
+    "CORE-HELLO-004": "messaging.md:294, pairing.md:310-324",
+    "CORE-HELLO-005": "messaging.md:295-296",
+    "CORE-HELLO-006": "messaging.md:28, messaging.md:278-298",
+    "CORE-HELLO-007": "connection.md:21",
+    "CORE-STATE-001": "messaging.md:377-379",
+    "CORE-STATE-002": "messaging.md:381-383",
+    "CORE-STATE-003": "messaging.md:389-392, template.md:139",
+    "CORE-TIME-001": "messaging.md:361",
 }
 STRICT_CHECK_ID = "CORE-STRICT-001"
 RECORDER_CHECK_ID = "CORE-RECORDER-001"
@@ -177,7 +177,7 @@ def check_noncompliance(noncompliance: Sequence[RecordedNoncompliance]) -> list[
     The strict server rejects a client at its first violation, so this is the verdict
     of every rule aiosendspin enforces, including those no other check covers. A
     violation CORE-NOISE-001 already reports is left to it. A
-    rejection for something spec 1.0.0-rc1 does not forbid, or for a reason with no
+    rejection for something spec 1.0.0-rc2 does not forbid, or for a reason with no
     known spec reference, is the validator's TOOL_ERROR, never the client's FAIL.
     """
     if not noncompliance:
@@ -756,7 +756,7 @@ def _strict_finding(observation: RecordedNoncompliance) -> Finding:
             STRICT_CHECK_ID,
             Verdict.TOOL_ERROR,
             "-",
-            f"aiosendspin rejected the client for something spec 1.0.0-rc1 does not forbid: "
+            f"aiosendspin rejected the client for something spec 1.0.0-rc2 does not forbid: "
             f"{observation.reason}",
             frames=frames,
         )

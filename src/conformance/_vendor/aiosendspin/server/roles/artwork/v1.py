@@ -9,15 +9,17 @@ This role handles artwork binary streaming to display clients:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import time
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from conformance._vendor.aiosendspin.models import pack_binary_header_raw
 from conformance._vendor.aiosendspin.models.artwork import (
     ArtworkChannel,
-    StreamArtworkChannelConfig,
     StreamRequestFormatArtwork,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     artwork_message_type,
     pack_artwork_announce,
     pack_artwork_cancel,
@@ -34,7 +36,7 @@ from conformance._vendor.aiosendspin.models.core import (
 from conformance._vendor.aiosendspin.models.types import ArtworkSource, PictureFormat
 from conformance._vendor.aiosendspin.server.roles.artwork.group import ArtworkGroupRole
 from conformance._vendor.aiosendspin.server.roles.base import Role
-from conformance._vendor.aiosendspin.util import create_task
+from conformance._vendor.aiosendspin.util import WARN_INTERVAL_S, create_task
 
 if TYPE_CHECKING:
     from conformance._vendor.aiosendspin.server.client import SendspinClient
@@ -78,6 +80,7 @@ class ArtworkV1Role(Role):
         self._scheduled_announced: set[int] = set()
         self._transfer_task: asyncio.Task[None] | None = None
         self._queue_changed = asyncio.Event()
+        self._last_oversized_log_s: float | None = None
 
     @property
     def role_id(self) -> str:
@@ -328,6 +331,7 @@ class ArtworkV1Role(Role):
 
     def _apply_channels(self, channels: list[ArtworkChannel]) -> None:
         """Stream `channels`, re-announcing the stream when its configuration changed."""
+        channels = self._cap_oversized(channels)
         if not self._client.available:
             # Kept for the stream that starts once the client is available.
             self._channels = channels
@@ -351,6 +355,39 @@ class ArtworkV1Role(Role):
         self._channels = channels
         self._start_stream()
 
+    def _cap_oversized(self, channels: list[ArtworkChannel]) -> list[ArtworkChannel]:
+        """Scale channels larger than the server's `artwork_max_side_px` down to fit."""
+        max_side = self._client._server.artwork_max_side_px  # noqa: SLF001
+        oversized = [
+            channel_num
+            for channel_num, channel in enumerate(channels)
+            if channel.source is not ArtworkSource.NONE
+            and max(channel.width or 0, channel.height or 0) > max_side
+        ]
+        if not oversized:
+            return channels
+        now_s = time.monotonic()
+        last_log_s = self._last_oversized_log_s
+        if last_log_s is None or now_s - last_log_s >= WARN_INTERVAL_S:
+            self._client._logger.warning(  # noqa: SLF001
+                "Capping artwork channels %s to %d pixels per side",
+                oversized,
+                max_side,
+            )
+            self._last_oversized_log_s = now_s
+        capped = list(channels)
+        for channel_num in oversized:
+            channel = channels[channel_num]
+            assert channel.width is not None
+            assert channel.height is not None
+            scale = max_side / max(channel.width, channel.height)
+            capped[channel_num] = dataclasses.replace(
+                channel,
+                width=max(1, round(channel.width * scale)),
+                height=max(1, round(channel.height * scale)),
+            )
+        return capped
+
     def _start_stream(self) -> None:
         """Send stream/start for the current channels, then their current images."""
         self._send_stream_start(_stream_configs(self._channels))
@@ -367,7 +404,7 @@ class ArtworkV1Role(Role):
         self._scheduled_announced.clear()
         self._stream_started = False
 
-    def _send_stream_start(self, configs: list[StreamArtworkChannelConfig]) -> None:
+    def _send_stream_start(self, configs: list[StreamStartArtworkChannel]) -> None:
         """Send stream/start with `configs` truncated after the last streamed channel."""
         streamed = [
             i for i, config in enumerate(configs) if config.source is not ArtworkSource.NONE
@@ -379,7 +416,7 @@ class ArtworkV1Role(Role):
         if self._client.info.artwork_support is not None:
             # A hello-wire client requires every declared channel, with format and size.
             stream_channels = [
-                StreamArtworkChannelConfig(
+                StreamStartArtworkChannel(
                     source=channel.source,
                     format=channel.format,
                     width=channel.width,
@@ -526,12 +563,12 @@ class ArtworkV1Role(Role):
             self._in_flight = None
 
 
-def _stream_configs(channels: list[ArtworkChannel]) -> list[StreamArtworkChannelConfig]:
+def _stream_configs(channels: list[ArtworkChannel]) -> list[StreamStartArtworkChannel]:
     """Return the stream/start config of every channel number, uncovered ones as `none`."""
     configs = [
-        StreamArtworkChannelConfig(source=ArtworkSource.NONE)
+        StreamStartArtworkChannel(source=ArtworkSource.NONE)
         if channel.source is ArtworkSource.NONE
-        else StreamArtworkChannelConfig(
+        else StreamStartArtworkChannel(
             source=channel.source,
             format=channel.format,
             width=channel.width,
@@ -540,4 +577,4 @@ def _stream_configs(channels: list[ArtworkChannel]) -> list[StreamArtworkChannel
         for channel in channels
     ]
     missing = MAX_ARTWORK_CHANNELS - len(configs)
-    return configs + [StreamArtworkChannelConfig(source=ArtworkSource.NONE)] * missing
+    return configs + [StreamStartArtworkChannel(source=ArtworkSource.NONE)] * missing

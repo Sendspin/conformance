@@ -8,6 +8,7 @@ __all__ = [
     "AudioCodec",
     "BinaryHeader",
     "BinaryMessageType",
+    "ClientLevelCommand",
     "ClientMessage",
     "DeviceInfo",
     "MediaCommand",
@@ -17,12 +18,13 @@ __all__ = [
     "RepeatMode",
     "Roles",
     "ServerMessage",
+    "SourceCommand",
+    "SpeakerChannel",
     "UndefinedField",
     "artwork",
     "color",
     "controller",
     "core",
-    "management",
     "metadata",
     "pack_binary_header",
     "pack_binary_header_raw",
@@ -32,8 +34,6 @@ __all__ = [
     "undefined_field",
     "unpack_binary_header",
     "visualizer",
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    "visualizer_draft_r1",
 ]
 import struct
 from typing import NamedTuple
@@ -43,19 +43,17 @@ from . import (
     color,
     controller,
     core,
-    management,
     metadata,
     player,
     source,
     types,
     visualizer,
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    visualizer_draft_r1,
 )
 from .core import DeviceInfo
 from .types import (
     AudioCodec,
     BinaryMessageType,
+    ClientLevelCommand,
     ClientMessage,
     MediaCommand,
     PictureFormat,
@@ -64,6 +62,8 @@ from .types import (
     RepeatMode,
     Roles,
     ServerMessage,
+    SourceCommand,
+    SpeakerChannel,
     UndefinedField,
     undefined_field,
 )
