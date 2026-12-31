@@ -14,7 +14,7 @@ from conformance._vendor.aiosendspin.models.controller import ControllerCommandP
 from conformance._vendor.aiosendspin.models.core import LegacyServerStateClearMessage
 from conformance._vendor.aiosendspin.models.types import MediaCommand
 from conformance._vendor.aiosendspin.server.roles.base import Role
-from conformance._vendor.aiosendspin.util import create_task
+from conformance._vendor.aiosendspin.util import PrefixLoggerAdapter, create_task
 
 if TYPE_CHECKING:
     from conformance._vendor.aiosendspin.models.core import ClientCommandPayload
@@ -48,7 +48,7 @@ class ControllerV1Role(Role):
         self._stream_started = False
         self._buffer_tracker = None
         self._group_role: ControllerGroupRole | None = None
-        self._logger = logger.getChild(str(client.client_id))
+        self._logger = PrefixLoggerAdapter(logger, str(client.client_id))
 
     @property
     def role_id(self) -> str:

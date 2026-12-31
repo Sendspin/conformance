@@ -29,10 +29,12 @@ from conformance._vendor.aiosendspin.models.core import (
 )
 from conformance._vendor.aiosendspin.models.player import (
     PLAYER_AUDIO_HEADER_SIZE,
+    MultichannelGroup,
     PlayerCommandPayload,
     PlayerStatePayload,
     StreamStartPlayer,
     SupportedAudioFormat,
+    multichannel_group_violation,
 )
 from conformance._vendor.aiosendspin.models.types import PlayerCommand
 from conformance._vendor.aiosendspin.server.audio import AudioFormat, BufferTracker
@@ -48,9 +50,15 @@ from conformance._vendor.aiosendspin.server.roles.player.audio_transformers impo
     OpusEncoder,
     PcmPassthrough,
 )
-from conformance._vendor.aiosendspin.server.roles.player.capabilities import can_encode_format, filter_encodable_formats
+from conformance._vendor.aiosendspin.server.roles.player.capabilities import (
+    MAX_SAMPLE_RATE,
+    can_encode_format,
+    filter_encodable_formats,
+)
 from conformance._vendor.aiosendspin.server.roles.player.events import (
+    ClientFormatChangedEvent,
     MinBufferChangedEvent,
+    MultichannelGroupChangedEvent,
     OutputDelayChangedEvent,
     RequiredLeadTimeChangedEvent,
     VolumeChangedEvent,
@@ -62,10 +70,9 @@ if TYPE_CHECKING:
 
 
 BUFFER_TRACKER_RESET_DELAY_S = 2.0
-# Largest required_lead_time_ms / min_buffer_ms the server honours; larger values are clamped.
+# Largest required_lead_time_ms the server honours. Larger values are clamped.
 MAX_TIMING_PARAMETER_MS = 30_000
-# Line-rate bursts cause packet loss on weak WiFi links.
-MAX_FILL_RATE = 4
+MAX_MIN_BUFFER_MS = 5_000
 
 
 @dataclass
@@ -76,7 +83,6 @@ class PlayerPersistentState:
     muted: bool = False
     buffer_tracker: BufferTracker | None = None
     buffer_capacity_scale: float = 1.0
-    max_duration_us: int = 30_000_000
     disconnect_time_us: int | None = None
     buffer_reset_handle: asyncio.TimerHandle | None = None
     output_delay_ms: int = 0
@@ -85,6 +91,7 @@ class PlayerPersistentState:
     state_supported_commands: list[PlayerCommand] = field(default_factory=list)
     preferred_format_override: AudioFormat | None = None
     preferred_codec_override: AudioCodec | None = None
+    multichannel_group: MultichannelGroup | None = None
 
 
 class PlayerV1Role(Role):
@@ -96,6 +103,8 @@ class PlayerV1Role(Role):
     - on_stream_clear(): Send stream/clear message
     - on_stream_end(): Send stream/end message
     """
+
+    requires_playback = True
 
     def __init__(
         self,
@@ -136,6 +145,8 @@ class PlayerV1Role(Role):
         self._pending_stream_start = False
         # Last format announced to the client via stream/start.
         self._last_sent_format: tuple[AudioCodec, int, int, int, str | None] | None = None
+        # Format announced by the stream/start before the last one.
+        self._previous_sent_format: tuple[AudioCodec, int, int, int, str | None] | None = None
         # End timestamp of the last audio chunk sent in the current stream.
         self._sent_end_us: int | None = None
 
@@ -157,6 +168,11 @@ class PlayerV1Role(Role):
     @preferred_format.setter
     def preferred_format(self, value: AudioFormat | None) -> None:
         self._preferred_format = value
+
+    @property
+    def client_format(self) -> SupportedAudioFormat | None:
+        """Return the format the client asked for on this connection, or None without one."""
+        return self._client_format
 
     @property
     def preferred_codec(self) -> AudioCodec | None:
@@ -229,6 +245,13 @@ class PlayerV1Role(Role):
         # Reset buffer tracker on (re)connect - client buffer is empty after reconnect
         if state.buffer_tracker is not None:
             state.buffer_tracker.reset()
+        support = self._client.info.player_support
+        if support is not None and any(
+            fmt.sample_rate > MAX_SAMPLE_RATE for fmt in support.supported_formats
+        ):
+            self._client._logger.warning(  # noqa: SLF001
+                "Skipping declared player formats above %s Hz", MAX_SAMPLE_RATE
+            )
         self._ensure_preferred_format()
         self._ensure_audio_requirements(force=True)
 
@@ -359,13 +382,18 @@ class PlayerV1Role(Role):
         )
         self.send_message(stream_start)
         self._stream_started = True
+        self._previous_sent_format = self._last_sent_format
         self._last_sent_format = current_format
 
     def on_audio_chunk(self, chunk: AudioChunk) -> None:
         """Send binary audio; the connection adds the header. Late audio is discarded there."""
         # Send deferred stream/start on first chunk (ensures encoder header is available)
         if self._pending_stream_start:
-            if not self._client.available:
+            connection = self._client.connection
+            # DEPRECATED(spec-pr-115): remove in aiosendspin <version>
+            if not self._client.available and not (
+                connection is not None and connection.leaves_external_source_on_stream_start
+            ):
                 # No stream/start, and so no audio, until the latest client/state
                 # reports the client available.
                 return
@@ -396,10 +424,17 @@ class PlayerV1Role(Role):
 
     def on_stream_clear(self) -> None:
         """Send stream/clear for an active stream and reset buffer-tracking state."""
-        if not self.has_connection():
+        connection = self._client.connection
+        if connection is None:
             return
 
         if self._stream_started:
+            dropped = connection.drop_queued_in_place_stream_start(self.role_family)
+            # The client keeps the format of the stream/start it received last.
+            if dropped == 1:
+                self._last_sent_format = self._previous_sent_format
+            elif dropped > 1:
+                self._last_sent_format = None
             self.send_message(StreamClearMessage(payload=StreamClearPayload(roles=["player"])))
         self._pending_stream_start = False
         self._sent_end_us = None
@@ -407,6 +442,26 @@ class PlayerV1Role(Role):
 
         if self._buffer_tracker is not None:
             self._buffer_tracker.reset()
+
+    def supports_timestamped_clear(self) -> bool:
+        """Player role keeps the audio buffered before a timestamped stream/clear."""
+        return True
+
+    def on_stream_clear_from(self, cut_us: int, chunk_start_us: int) -> None:  # noqa: ARG002
+        """Send stream/clear from the chunk that holds the cut and forget the audio after it."""
+        if self._sent_end_us is not None:
+            self._sent_end_us = min(self._sent_end_us, chunk_start_us)
+        if not self.has_connection():
+            return
+
+        if self._stream_started:
+            self.send_message(
+                StreamClearMessage(
+                    payload=StreamClearPayload(roles=["player"], from_timestamp=chunk_start_us)
+                )
+            )
+        if self._buffer_tracker is not None:
+            self._buffer_tracker.discard_from(chunk_start_us)
 
     def on_stream_end(self) -> None:
         """Send stream/end for an active stream and reset state."""
@@ -457,6 +512,11 @@ class PlayerV1Role(Role):
     @output_delay_ms.setter
     def output_delay_ms(self, value: int) -> None:
         self._state().output_delay_ms = value
+
+    @property
+    def multichannel_group(self) -> MultichannelGroup | None:
+        """The multichannel group this player reports, None when it reports none."""
+        return self._state().multichannel_group
 
     @property
     def required_lead_time_ms(self) -> int:
@@ -515,7 +575,7 @@ class PlayerV1Role(Role):
 
     def get_min_buffer_us(self) -> int:
         """Return reported minimum buffer in microseconds, clamped to the server maximum."""
-        return min(max(self.min_buffer_ms, 0), MAX_TIMING_PARAMETER_MS) * 1_000
+        return min(max(self.min_buffer_ms, 0), MAX_MIN_BUFFER_MS) * 1_000
 
     def get_output_delay_ms(self) -> int:
         """Return output delay for protocol API."""
@@ -542,6 +602,35 @@ class PlayerV1Role(Role):
                     player=PlayerCommandPayload(
                         command=command,
                         output_delay_ms=delay_ms,
+                    )
+                )
+            )
+        )
+
+    def set_multichannel_group(self, group: MultichannelGroup | None) -> None:
+        """Store `group` on the player, or remove its multichannel group with None.
+
+        Does nothing unless the player lists `set_multichannel_group`. Raises ValueError
+        when `group` breaks the spec's limits, or gives the player more than one speaker
+        while none of its `supported_formats` has that many channels.
+        """
+        if group is not None:
+            if (violation := multichannel_group_violation(group)) is not None:
+                raise ValueError(f"multichannel_group {violation}")
+            speakers = len(group.speakers)
+            support = self._client.info.player_support
+            formats = support.supported_formats if support is not None else []
+            if speakers > 1 and not any(fmt.channels == speakers for fmt in formats):
+                raise ValueError(f"player has no supported format with {speakers} channels")
+        if PlayerCommand.SET_MULTICHANNEL_GROUP not in self.state_supported_commands:
+            return
+
+        self._client.send_message(
+            ServerCommandMessage(
+                payload=ServerCommandPayload(
+                    player=PlayerCommandPayload(
+                        command=PlayerCommand.SET_MULTICHANNEL_GROUP,
+                        multichannel_group=group,
                     )
                 )
             )
@@ -671,6 +760,8 @@ class PlayerV1Role(Role):
             or state.min_buffer_ms is None
         ):
             reasons.append("omitted required player timing fields")
+        if state.min_buffer_ms is not None and state.min_buffer_ms > MAX_MIN_BUFFER_MS:
+            reasons.append(f"reported min_buffer_ms above {MAX_MIN_BUFFER_MS}")
         commands = state.supported_commands
         # DEPRECATED(spec-pr-177): remove in aiosendspin <version>
         # A pre-#177 hello's commands count as declared; that client is already flagged.
@@ -689,13 +780,15 @@ class PlayerV1Role(Role):
         # DEPRECATED(spec-pr-164): remove in aiosendspin <version>
         if state.legacy_delay_key:
             reasons.append(f"used the pre-rename '{state.legacy_delay_key}' key")
-        if state.ignored_commands:
-            reasons.append("declared unrecognized supported_commands")
         # DEPRECATED(spec-pr-164): remove in aiosendspin <version>
         if state.supported_commands and PlayerCommand.SET_STATIC_DELAY in state.supported_commands:
             reasons.append("declared the pre-rename 'set_static_delay' command")
         if state.format is not None and not self._is_declared_format(state.format):
             reasons.append("preferred a format not in the client's declared supported_formats")
+        if state.multichannel_group is not None and (
+            violation := multichannel_group_violation(state.multichannel_group)
+        ):
+            reasons.append(f"reported an invalid multichannel_group: {violation}")
         return reasons
 
     def on_client_state(self, payload: ClientStatePayload) -> None:
@@ -744,6 +837,7 @@ class PlayerV1Role(Role):
 
         self._apply_state_timing(state)
         self._apply_state_format(state)
+        self._apply_state_multichannel_group(state)
 
     def on_initial_client_state(self, payload: ClientStatePayload) -> None:
         """Apply the timing and preferred format the stream join schedules and announces with."""
@@ -862,14 +956,16 @@ class PlayerV1Role(Role):
             and self.required_lead_time_ms != state.required_lead_time_ms
         ):
             self.required_lead_time_ms = state.required_lead_time_ms
-            self._log_if_clamped("required_lead_time_ms", state.required_lead_time_ms)
+            self._log_if_clamped(
+                "required_lead_time_ms", state.required_lead_time_ms, MAX_TIMING_PARAMETER_MS
+            )
             self.emit_client_event(
                 RequiredLeadTimeChangedEvent(required_lead_time_ms=state.required_lead_time_ms)
             )
 
         if state.min_buffer_ms is not None and self.min_buffer_ms != state.min_buffer_ms:
             self.min_buffer_ms = state.min_buffer_ms
-            self._log_if_clamped("min_buffer_ms", state.min_buffer_ms)
+            self._log_if_clamped("min_buffer_ms", state.min_buffer_ms, MAX_MIN_BUFFER_MS)
             self.emit_client_event(MinBufferChangedEvent(min_buffer_ms=state.min_buffer_ms))
 
     def _apply_state_format(self, state: PlayerStatePayload) -> None:
@@ -886,12 +982,24 @@ class PlayerV1Role(Role):
             if self._is_declared_format(state.format):
                 self._set_client_format(state.format)
 
+    def _apply_state_multichannel_group(self, state: PlayerStatePayload) -> None:
+        """Store the multichannel group of a client/state player object, emitting a change."""
+        group = state.multichannel_group
+        # An invalid one was flagged by client_state_deviations and keeps the stored one.
+        if group is not None and multichannel_group_violation(group) is not None:
+            return
+        if group == self.multichannel_group:
+            return
+        self._state().multichannel_group = group
+        self.emit_client_event(MultichannelGroupChangedEvent(multichannel_group=group))
+
     def _set_client_format(self, audio_format: SupportedAudioFormat | None) -> None:
         """Store the client's format preference and apply it when it changed."""
         if audio_format == self._client_format:
             return
         self._client_format = audio_format
         self._apply_preferred_format()
+        self.emit_client_event(ClientFormatChangedEvent(client_format=audio_format))
 
     def _apply_preferred_format(self) -> None:
         """Re-derive the stream format; restart an active stream only when it changed."""
@@ -911,10 +1019,10 @@ class PlayerV1Role(Role):
         ):
             self._begin_format_transition()
 
-    def _log_if_clamped(self, name: str, value: int) -> None:
-        if value > MAX_TIMING_PARAMETER_MS:
+    def _log_if_clamped(self, name: str, value: int, maximum: int) -> None:
+        if value > maximum:
             self._client._logger.debug(  # noqa: SLF001
-                "Clamping %s=%s to %s ms", name, value, MAX_TIMING_PARAMETER_MS
+                "Clamping %s=%s to %s ms", name, value, maximum
             )
 
     def _legacy_hello_commands(self) -> list[PlayerCommand] | None:
@@ -938,7 +1046,7 @@ class PlayerV1Role(Role):
 
         capacity = int(support.buffer_capacity * state.buffer_capacity_scale)
         capacity = max(1, capacity)
-        max_duration_us = state.max_duration_us
+        max_duration_us = self._client._server.player_max_buffer_duration_ms * 1000  # noqa: SLF001
 
         if state.buffer_tracker is None:
             state.buffer_tracker = BufferTracker(
@@ -946,7 +1054,6 @@ class PlayerV1Role(Role):
                 client_id=self._client.client_id,
                 capacity_bytes=capacity,
                 max_duration_us=max_duration_us,
-                max_fill_rate=MAX_FILL_RATE,
             )
         else:
             state.buffer_tracker.capacity_bytes = capacity
@@ -1058,6 +1165,7 @@ class PlayerV1Role(Role):
                 frame_duration_us=frame_duration_us,
             )
 
+        previous = self._audio_requirements
         self._audio_requirements = AudioRequirements(
             sample_rate=audio_format.sample_rate,
             bit_depth=bit_depth,
@@ -1066,3 +1174,6 @@ class PlayerV1Role(Role):
             channel_id=channel_id,
             frame_duration_us=frame_duration_us,
         )
+        if previous is None or previous.transformer is not transformer:
+            # A reconnecting role is missing from its client's active_roles until it connects.
+            group.prune_transformer_pool(keep=transformer)

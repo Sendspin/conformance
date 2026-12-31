@@ -49,8 +49,8 @@ if TYPE_CHECKING:
 # The languages the validator may name in server/hello, for a client that speaks the code.
 SPOKEN_LANGUAGES = {"de": "German", "es": "Spanish", "fr": "French", "it": "Italian", "nl": "Dutch"}
 STEP_CHECKS: dict[str, tuple[str, ...]] = {
-    "P2 QR": tuple(f"{DYNAMIC_QR}-00{n}" for n in range(1, 10)),
-    "P2": tuple(f"{DYNAMIC}-{n:03d}" for n in range(1, 13)),
+    "P2 QR": tuple(f"{DYNAMIC_QR}-{n:03d}" for n in range(1, 11)),
+    "P2": tuple(f"{DYNAMIC}-{n:03d}" for n in range(1, 14)),
     "P3": tuple(f"{STATIC}-00{n}" for n in range(1, 9)),
     "P4 cancel": (f"{CONTROL}-001",),
     "P4 timeout": (f"{CONTROL}-002",),
@@ -61,9 +61,19 @@ _RESPONSE_S = 10.0
 # How long to watch a connection for a late refusal once a step's exchange is done.
 _SETTLE_S = 3.0
 _DYNAMIC_DIGITS, _STATIC_DIGITS, _QR_CODE_BYTES = 6, 8, 24
+# The check that each P2 step's attempt waited for a pairing window.
+_GATING_CHECKS = {"P2": f"{DYNAMIC}-013", "P2 QR": f"{DYNAMIC_QR}-010"}
 _OPEN_WINDOW = (
     "[P3 window] Open the pairing window on your device (button or gesture), then type the "
     "8-digit code."
+)
+_TRIGGER_PAIRING = (
+    "[P2 window] Your app is waiting for you: trigger pairing on your device (button or gesture)."
+)
+# pairing.md:171 has the server say this for every dynamic attempt.
+_TRUST_ONLY_A_TRIGGERED_CODE = (
+    "Read the code only after you triggered pairing on your device yourself. A code it shows "
+    "without that is not to be trusted."
 )
 # What initiate_pairing raises for an attempt that did not pair.
 ATTEMPT_ERRORS = (
@@ -134,9 +144,7 @@ class CodePairing:
             method=PairMethod.DYNAMIC_PAIRING_CODE,
             pairing_code_provider=entry.provide,
             pairing_format=pairing_format,
-            on_pair_pending=self._pending(
-                "[P2 held back] Your app is holding pairing back until you act on it in the app."
-            ),
+            on_pair_pending=self._pending(_TRIGGER_PAIRING),
         )
         task = asyncio.create_task(self._attempt(number, attempt))
         try:
@@ -171,6 +179,7 @@ class CodePairing:
         return _complete(
             step,
             [
+                *checks.check_gated(record, since, _GATING_CHECKS[step]),
                 *checks.check_commit(record, since, prefix),
                 *checks.check_pairing_index(record, since, f"{prefix}-002"),
                 *checks.check_cpace_lengths(record, since, f"{prefix}-003"),
@@ -221,7 +230,7 @@ class CodePairing:
         return _complete(
             "P3",
             [
-                *checks.check_static_pending(record, since),
+                *checks.check_gated(record, since, f"{STATIC}-001"),
                 *checks.check_pairing_index(record, since, f"{STATIC}-002"),
                 *checks.check_static_shape(record, since),
                 *checks.check_static_order(record, since),
@@ -409,9 +418,10 @@ class CodePairing:
         """
         Return an attempt with the client's code method that enters no code, or None.
 
-        A static-code attempt held back asks the user for the window gesture with
-        `gesture`, or waits silently when it is None.
+        An attempt held back asks the user for the window gesture with `gesture`, or
+        waits silently when it is None.
         """
+        on_pair_pending = self._pending(gesture) if gesture is not None else None
         dynamic = methods.get("dynamic_pairing_code")
         formats = dynamic.get("formats") if isinstance(dynamic, dict) else None
         if isinstance(formats, list) and formats:
@@ -421,12 +431,13 @@ class CodePairing:
                 pairing_format=(
                     PairingCodeFormat.DIGITS if "digits" in formats else PairingCodeFormat.QR_CODE
                 ),
+                on_pair_pending=on_pair_pending,
             )
         if "static_pairing_code" in methods:
             return PairingAttempt(
                 method=PairMethod.STATIC_PAIRING_CODE,
                 pairing_code_provider=_never,
-                on_pair_pending=self._pending(gesture) if gesture is not None else None,
+                on_pair_pending=on_pair_pending,
             )
         return None
 
@@ -490,6 +501,7 @@ class DynamicEntry:
         """Return the code to enter for the next round."""
         self._round += 1
         if self._round == 1:
+            self._prompter.instruct(_TRUST_ONLY_A_TRIGGERED_CODE)
             right = await self._ask_right(
                 "Your app should now show (or speak) a 6-digit code. Type it here, exactly as shown"
             )

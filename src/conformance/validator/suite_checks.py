@@ -3,7 +3,7 @@ Machine checks for the unpaired, pairing and post-pairing suites.
 
 Each check is a pure function of the `ConnectionRecord` of the connection its step
 ran on, judged once the step is over. References are to the Sendspin spec at tag
-`1.0.0-rc1`. Which PSK keyed a handshake is not in any frame, since the Noise
+`1.0.0-rc2`. Which PSK keyed a handshake is not in any frame, since the Noise
 payload naming it is encrypted, so those checks read the KEYED and
 CREDENTIAL_MISMATCH events the session recorded from aiosendspin.
 """
@@ -20,23 +20,23 @@ from .findings import Finding, Verdict
 from .recorder import EventKind, RecordedFrame
 
 SPEC_REFS = {
-    "UNPAIRED-001": "connection.md:105, connection.md:119",
-    "UNPAIRED-002": "messaging.md:251-253, messaging.md:257",
-    "UNPAIRED-003": "pairing.md:47, messaging.md:297-299",
-    "UNPAIRED-004": "messaging.md:251-255",
-    "PAIR-PSK-001": "pairing.md:246-268",
+    "UNPAIRED-001": "connection.md:112, connection.md:126",
+    "UNPAIRED-002": "messaging.md:328-330, messaging.md:334",
+    "UNPAIRED-003": "pairing.md:47, messaging.md:377-379",
+    "UNPAIRED-004": "messaging.md:328-332",
+    "PAIR-PSK-001": "pairing.md:251-273",
     "PAIR-PSK-002": "pairing.md:86-95",
-    "PAIR-PSK-003": "pairing.md:79, pairing.md:83, connection.md:147-151",
-    "PAIR-PSK-004": "pairing.md:59, pairing.md:84, pairing.md:327, pairing.md:338-341",
-    "PAIR-PSK-005": "pairing.md:59, pairing.md:388-390",
-    "PAIR-PSK-006": "pairing.md:3, pairing.md:23, connection.md:147-151",
-    "PAIR-PSK-007": "messaging.md:239-241, connection.md:151",
-    "POSTPAIR-001": "connection.md:119-121, pairing.md:23",
-    "POSTPAIR-002": "connection.md:119, connection.md:123-129",
-    "POSTPAIR-003": "messaging.md:450-456, messaging.md:473",
-    "POSTPAIR-004": "messaging.md:456, connection.md:125",
+    "PAIR-PSK-003": "pairing.md:79, pairing.md:83, connection.md:154-158",
+    "PAIR-PSK-004": "pairing.md:59, pairing.md:84, pairing.md:332, pairing.md:343-346",
+    "PAIR-PSK-005": "pairing.md:59, pairing.md:308, pairing.md:393-395",
+    "PAIR-PSK-006": "pairing.md:3, pairing.md:23, connection.md:154-158",
+    "PAIR-PSK-007": "messaging.md:316-318, connection.md:158",
+    "POSTPAIR-001": "connection.md:126-128, pairing.md:23",
+    "POSTPAIR-002": "connection.md:126, connection.md:130-136",
+    "POSTPAIR-003": "messaging.md:561-567, messaging.md:584",
+    "POSTPAIR-004": "messaging.md:567, connection.md:132",
     "POSTPAIR-005": "pairing.md:23",
-    "POSTPAIR-006": "roles/player/v1.md:59",
+    "POSTPAIR-006": "roles/player/v1.md:64",
 }
 # aiosendspin's PskCategory values, as KEYED events record them.
 LONG_TERM, PAIRING, SENTINEL = "long_term", "pairing", "sentinel"
@@ -121,7 +121,7 @@ def check_pairing_required(record: ConnectionRecord) -> list[Finding]:
 
     The validator declared `['playback']` with roles on a Sentinel session whose
     client/hello reported unpaired access disabled. Enabling it would make that
-    activation admissible, so the first rule of messaging.md:251 applies.
+    activation admissible, so the first rule of messaging.md:328 applies.
     """
     if unpaired_access(record) is not False:
         return [_n_a("UNPAIRED-002", "the client/hello did not report unpaired access disabled")]
@@ -451,7 +451,7 @@ def check_long_term_reconnect(record: ConnectionRecord) -> list[Finding]:
     POSTPAIR-001: reconnecting while paired matches the long-term PSK.
 
     This also covers R2: the client accepts the record only after checking its stored
-    server_id against server/init (connection.md:121).
+    server_id against server/init (connection.md:128).
     """
     return _judge_keying(
         record,

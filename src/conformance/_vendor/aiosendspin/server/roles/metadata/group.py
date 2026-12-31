@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 
 from conformance._vendor.aiosendspin.models.core import ServerStateMessage, ServerStatePayload
-from conformance._vendor.aiosendspin.models.metadata import SessionUpdateMetadata
+from conformance._vendor.aiosendspin.models.metadata import MetadataStatePayload
 from conformance._vendor.aiosendspin.server.roles.metadata.events import MetadataClearedEvent, MetadataUpdatedEvent
-from conformance._vendor.aiosendspin.server.roles.metadata.state import Metadata
+from conformance._vendor.aiosendspin.server.roles.metadata.state import (
+    ARTWORK_URL_MAX_BYTES,
+    TEXT_FIELDS,
+    TEXT_MAX_BYTES,
+    Metadata,
+)
 from conformance._vendor.aiosendspin.server.roles.scheduled_state import ScheduledStateGroupRole
+
+logger = logging.getLogger(__name__)
 
 _UNSET = object()
 
@@ -40,9 +48,13 @@ class MetadataGroupRole(ScheduledStateGroupRole[Metadata]):
         return current.track_progress_at(current_time_us)
 
     def freeze_progress(self) -> None:
-        """Snapshot current progress and stop further client-side progress extrapolation."""
+        """Snapshot current progress and stop further client-side progress extrapolation.
+
+        A scheduled metadata update is cancelled even when there is no position to freeze.
+        """
         metadata = self.metadata
         if metadata is None or (current_progress := self.track_progress) is None:
+            self.cancel_scheduled()
             return
 
         self.set_metadata(
@@ -92,6 +104,23 @@ class MetadataGroupRole(ScheduledStateGroupRole[Metadata]):
 
         Raises ValueError when scheduling None. Schedule `Metadata()` to blank the metadata.
         """
+        if metadata is not None:
+            for field in TEXT_FIELDS:
+                value = getattr(metadata, field)
+                if value is not None and len(value.encode()) > TEXT_MAX_BYTES:
+                    logger.debug(
+                        "Metadata %s is over %d bytes in UTF-8, clients get it truncated: %s",
+                        field,
+                        TEXT_MAX_BYTES,
+                        value,
+                    )
+            url = metadata.artwork_url
+            if url is not None and len(url.encode()) > ARTWORK_URL_MAX_BYTES:
+                logger.debug(
+                    "Artwork URL is %d bytes in UTF-8, over %d, clients don't get it",
+                    len(url.encode()),
+                    ARTWORK_URL_MAX_BYTES,
+                )
         self._apply_metadata(metadata, timestamp_us=timestamp_us, force=False)
 
     def seek(self, track_progress: int) -> None:
@@ -222,7 +251,7 @@ class MetadataGroupRole(ScheduledStateGroupRole[Metadata]):
 
     def _state_message(self, state: Metadata | None, timestamp_us: int) -> ServerStateMessage:
         metadata_update = (
-            SessionUpdateMetadata(timestamp=timestamp_us)
+            MetadataStatePayload(timestamp=timestamp_us)
             if state is None
             else state.snapshot_update(timestamp_us)
         )
